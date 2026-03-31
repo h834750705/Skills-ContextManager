@@ -1,14 +1,12 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
     <head>
         <meta charset="UTF-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-        <title>Context Manager</title>
+        <title>技能管理中心</title>
         <meta
             name="description"
-            content="Context Manager – manage skills, workflows as a contexts via MCP server. You
-            can turn on/off skills and Workflows, change mode Always
-            load/Dynamic"
+            content="技能管理平台：管理技能，支持上传、编辑与 Git 同步。"
         />
         <link rel="stylesheet" href="styles.css" />
     </head>
@@ -17,137 +15,48 @@
         <div id="app">
             <!-- ═══ Top Bar ═══ -->
             <div class="top-bar">
-                <h1>🧩 <span> Skill-ContextManager </span></h1>
-                <!--<p>
-                    manage skills, workflows as a contexts via MCP server. You
-                    can turn on/off skills and Workflows, change mode "Always
-                    load" / "Dynamic"
-                </p>-->
+                <h1>🧩 <span> 技能管理中心 </span></h1>
+                <div class="top-current-folder-badge" id="top-current-folder-badge">
+                    当前目录：未选择
+                </div>
                 <div class="top-bar-actions">
-                    <div class="skillhub-selector">
-                        <select
-                            class="search-input"
-                            id="skillhub-dropdown"
-                            onchange="switchSkillHub(this.value)"
-                            title="Select or create SkillHub"
-                        >
-                            <option value="">-- Select SkillHub --</option>
-                        </select>
-                        <button
-                            class="btn btn-sm"
-                            onclick="showNewSkillHubDialog()"
-                            title="Create new SkillHub"
-                        >
-                            + New
-                        </button>
-                        <button
-                            class="btn btn-sm btn-danger"
-                            onclick="deleteCurrentSkillHub()"
-                            id="delete-skillhub-btn"
-                            style="display: none"
-                            title="Delete current SkillHub"
-                        >
-                            🗑
-                        </button>
-                    </div>
+                    <button
+                        class="btn btn-sm btn-primary"
+                        onclick="showGitSyncDialog()"
+                        title="提交并推送技能库代码"
+                    >
+                        ⬆️ 提交/推送
+                    </button>
                     <button
                         class="btn btn-sm"
                         onclick="refreshAll()"
-                        title="Refresh"
+                        title="刷新"
                     >
-                        🔄 Refresh
+                        🔄 刷新
                     </button>
                 </div>
             </div>
 
-            <!-- ═══ Main 3-Panel Layout ═══ -->
-            <script>
-                // Apply saved panel widths immediately before render to prevent flash
-                (function() {
-                    const saved = localStorage.getItem('panel-widths');
-                    if (saved) {
-                        try {
-                            const widths = JSON.parse(saved);
-                            const containerWidth = window.innerWidth;
-                            const separatorWidth = 4;
-                            const skillsWidth = containerWidth - widths.library - widths.context - (separatorWidth * 2);
-                            if (skillsWidth > 200) {
-                                document.documentElement.style.setProperty('--panel-library', widths.library + 'px');
-                                document.documentElement.style.setProperty('--panel-context', widths.context + 'px');
-                            }
-                        } catch (e) {}
-                    }
-                })();
-            </script>
             <div class="main-content">
                 <!-- ── Left Panel: Library ── -->
                 <div class="panel library-panel" id="library-panel">
                     <div class="panel-header">
-                        <h2>Library</h2>
-                        <div class="library-actions">
-                            <button
-                                class="btn btn-primary btn-sm"
-                                id="library-new-btn"
-                                onclick="showNewSkillDialog()"
-                            >
-                                + New Skill
-                            </button>
-                            <button
-                                class="btn btn-sm"
-                                id="library-folder-btn"
-                                onclick="triggerFolderImport()"
-                                title="Import from Folder"
-                            >
-                                📂 Folder
-                            </button>
-                            <button
-                                class="btn btn-sm"
-                                id="library-github-btn"
-                                onclick="showGithubImportDialog()"
-                                title="Import from GitHub"
-                            >
-                                🐙 GitHub
-                            </button>
-                            <button
-                                class="btn btn-sm"
-                                id="library-skillssh-btn"
-                                onclick="showSkillsShImportDialog()"
-                                title="Import from Skills.sh"
-                            >
-                                ⚡ Skills.sh
-                            </button>
-                        </div>
-                        <div class="library-tabs">
-                            <div
-                                class="library-tab active"
-                                data-tab="skills"
-                                onclick="switchLibraryTab('skills')"
-                            >
-                                Skills
-                            </div>
-                            <div
-                                class="library-tab"
-                                data-tab="workflows"
-                                onclick="switchLibraryTab('workflows')"
-                            >
-                                Workflows
-                            </div>
-                        </div>
+                        <h2>技能库</h2>
                         <div class="library-filters">
                             <select id="library-sort" class="filter-select" onchange="filterLibrary()">
-                                <option value="name-asc">Name ↑</option>
-                                <option value="name-desc">Name ↓</option>
-                                <option value="date-desc" selected>Newest</option>
-                                <option value="date-asc">Oldest</option>
+                                <option value="manual">自定义顺序</option>
+                                <option value="name-asc">名称 ↑</option>
+                                <option value="name-desc">名称 ↓</option>
+                                <option value="date-desc" selected>最新</option>
+                                <option value="date-asc">最早</option>
                             </select>
                             <select id="library-time" class="filter-select" onchange="filterLibrary()">
-                                <option value="all">All time</option>
-                                <option value="today">Today</option>
-                                <option value="week">This week</option>
-                                <option value="month">This month</option>
+                                <option value="all">全部时间</option>
+                                <option value="today">今天</option>
+                                <option value="week">本周</option>
+                                <option value="month">本月</option>
                             </select>
-                            <button class="btn btn-sm btn-icon" id="library-fav-btn" onclick="toggleFavFilter()" title="Show favorites only">☆</button>
-                            <button class="btn btn-sm btn-icon" id="library-active-btn" onclick="toggleActiveFilter()" title="Show active/inactive">●</button>
+                            <button class="btn btn-sm btn-icon" id="library-fav-btn" onclick="toggleFavFilter()" title="仅看收藏">☆</button>
                         </div>
                     </div>
                     <div style="padding: 8px 14px 0" class="search-row">
@@ -155,103 +64,15 @@
                             type="text"
                             class="search-input"
                             id="library-search"
-                            placeholder="Search skills..."
+                            placeholder="搜索技能..."
                             oninput="filterLibrary()"
                         />
-                        <button class="btn btn-sm search-mode-btn" id="library-search-mode" onclick="toggleLibrarySearchMode()" title="Search in descriptions">📝</button>
+                        <button class="btn btn-sm search-mode-btn" id="library-search-mode" onclick="toggleLibrarySearchMode()" title="在描述中搜索">📝</button>
                     </div>
-                    <div class="panel-body" id="library-list"></div>
-                    <div class="panel-footer" id="library-status">0 skills</div>
-                </div>
-
-                <!-- ── Separator 1: Between Library and Contexts ── -->
-                <div class="panel-separator" id="separator1"></div>
-
-                <!-- ── Middle Panel: Contexts ── -->
-                <div class="panel context-panel" id="context-panel">
-                    <div class="panel-header">
-                        <h2>Context cells</h2>
-                        <div class="context-actions">
-                            <button
-                                class="btn btn-primary btn-sm"
-                                onclick="showNewContextDialog()"
-                            >
-                                + New Context cell
-                            </button>
-                            <button
-                                class="btn btn-sm"
-                                onclick="showNewSettingsProfileDialog()"
-                                title="Create new settings profile from current settings"
-                            >
-                                + New Settingsprofile
-                            </button>
-                            <button
-                                class="btn btn-sm"
-                                onclick="saveCurrentSettingsProfile()"
-                                id="save-profile-btn"
-                                disabled
-                                title="Save changes to selected profile"
-                            >
-                                💾 Save Settingsprofile
-                            </button>
-                        </div>
-                        <div class="settings-profile-selector">
-                            <select
-                                class="search-input"
-                                id="settings-profile-dropdown"
-                                onchange="loadSettingsProfile(this.value)"
-                            >
-                                <option value="">
-                                    -- Select Settingsprofile --
-                                </option>
-                            </select>
-                            <button
-                                class="btn btn-sm btn-danger"
-                                onclick="deleteSettingsProfile()"
-                                id="delete-profile-btn"
-                                style="display: none"
-                                title="Delete selected profile"
-                            >
-                                🗑
-                            </button>
-                        </div>
-                        <div style="padding-top: 8px;">
-                            <input
-                                type="text"
-                                class="search-input"
-                                id="context-search"
-                                placeholder="Search contexts..."
-                                oninput="filterContexts()"
-                            />
-                        </div>
+                    <div class="panel-body library-panel-body">
+                        <div id="library-folder-tree" class="library-folder-tree"></div>
                     </div>
-                    <div class="panel-body" id="context-list"></div>
-                    <div class="panel-footer" id="context-status">
-                        0 contexts
-                    </div>
-                </div>
-
-                <!-- ── Separator 2: Between Contexts and Skills ── -->
-                <div class="panel-separator" id="separator2"></div>
-
-                <!-- ── Right Panel: Context Skills ── -->
-                <div class="panel skills-panel" id="skills-panel">
-                    <div class="panel-header">
-                        <div class="panel-context-name" id="skills-panel-title">
-                            Select a context
-                        </div>
-                    </div>
-                    <div class="panel-body" id="skills-list">
-                        <div class="skill-empty-state">
-                            <div class="empty-icon">📦</div>
-                            <p>Context cell not selected</p>
-                            <p class="hint">
-                                Click a Context cell in the middle panel to view
-                                its skills
-                            </p>
-                        </div>
-                    </div>
-                    <div class="panel-footer" id="skills-status"></div>
+                    <div class="panel-footer" id="library-status">0 个技能</div>
                 </div>
             </div>
 
@@ -259,9 +80,9 @@
             <div class="status-bar">
                 <div class="status-left">
                     <span class="status-indicator"
-                        ><span class="status-dot"></span> Connected</span
+                        ><span class="status-dot"></span> 已连接</span
                     >
-                    <span id="status-message">Ready</span>
+                    <span id="status-message">就绪</span>
                 </div>
                 <span id="status-storage"></span>
             </div>
@@ -272,7 +93,7 @@
             <div class="modal">
                 <div class="modal-header">
                     <h3>
-                        📝 <span id="editor-skill-title">Skill Editor</span>
+                        📝 <span id="editor-skill-title">技能编辑器</span>
                     </h3>
                     <button class="modal-close" onclick="closeSkillEditor()">
                         ✕
@@ -286,13 +107,13 @@
                                     class="btn btn-sm btn-primary"
                                     onclick="editorNewFile()"
                                 >
-                                    + File
+                                    + 文件
                                 </button>
                                 <button
                                     class="btn btn-sm"
                                     onclick="editorNewFolder()"
                                 >
-                                    📁 Folder
+                                    📁 文件夹
                                 </button>
                             </div>
                         </div>
@@ -315,7 +136,7 @@
                                 class="btn btn-sm btn-primary"
                                 onclick="editorSaveFile()"
                             >
-                                💾 Save
+                                💾 保存
                             </button>
                             <button
                                 class="btn btn-sm btn-danger"
@@ -326,12 +147,12 @@
                         </div>
                         <div class="modal-editor-content">
                             <div class="modal-editor-empty" id="editor-empty">
-                                Select a file to edit
+                                请选择文件开始编辑
                             </div>
                             <textarea
                                 id="editor-textarea"
                                 style="display: none"
-                                placeholder="File content..."
+                                placeholder="文件内容..."
                             ></textarea>
                         </div>
                     </div>

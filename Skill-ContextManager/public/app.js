@@ -1,29 +1,54 @@
 /* ═══════════════════════════════════════════════════════
-   Context Manager Web — Frontend Application Logic
+   Skill Manager Web — Frontend Application Logic
    ═══════════════════════════════════════════════════════ */
 
 // ── State ──
-let contexts = [];
 let librarySkills = [];
-let libraryWorkflows = [];
-let selectedContext = null;
-let contextSkills = [];
-let contextWorkflows = [];
-let currentLibraryTab = "skills";
 let libraryFavFilter = false;
-let libraryActiveFilter = null; // null = all, true = active, false = inactive
-let favorites = JSON.parse(localStorage.getItem('library-favorites') || '{}');
+let favorites = JSON.parse(localStorage.getItem("library-favorites") || "{}");
 let librarySearchInDesc = false;
+let creatingLibrarySkill = false;
+let creatingLibraryFolder = false;
+let renamingLibraryFolder = false;
+let deletingLibraryFolder = false;
+let libraryFolders = [];
+let currentLibraryFolder = "";
+let libraryAllSkills = [];
+let libraryLoadSeq = 0;
+let skillOrder = JSON.parse(localStorage.getItem("library-skill-order") || "{}");
+let libraryTreeExpanded = new Set(
+  JSON.parse(localStorage.getItem("library-folder-tree-expanded") || "[]"),
+);
+let uploadTargetFolder = "";
+const UNGROUPED_FOLDER = "__ungrouped__";
 
 // ── Editor State ──
-let editorContext = null;
-let editorSource = null;
 let editorFiles = [];
 let editorCurrentFile = null;
 let editorDirty = false;
 let editorExpandedFolders = new Set();
 
 // ════════════════════════════════════════════ API HELPERS ══════════════════════════════
+
+function resolveApiUrl(inputUrl) {
+  if (!String(inputUrl || "").startsWith("/api/")) return inputUrl;
+  if (
+    typeof window !== "undefined" &&
+    window.__SKILL_MANAGER_API_BASE__
+  ) {
+    return `${window.__SKILL_MANAGER_API_BASE__}${inputUrl}`;
+  }
+  if (window.location.protocol === "file:") {
+    return `http://127.0.0.1:3000${inputUrl}`;
+  }
+  const isLocalHost =
+    window.location.hostname === "127.0.0.1" ||
+    window.location.hostname === "localhost";
+  if (isLocalHost && window.location.port && window.location.port !== "3000") {
+    return `http://127.0.0.1:3000${inputUrl}`;
+  }
+  return inputUrl;
+}
 
 async function api(url, method = "GET", body = null) {
   const opts = { method, headers: { "Content-Type": "application/json" } };
@@ -35,12 +60,86 @@ async function api(url, method = "GET", body = null) {
       opts.body = JSON.stringify(body);
     }
   }
-  const res = await fetch(url, opts);
+  let res;
+  try {
+    res = await fetch(resolveApiUrl(url), opts);
+  } catch (_) {
+    throw new Error(
+      "无法连接后端服务。请用命令启动：npm --prefix /Users/admin/Documents/xiangmu/Skills-ContextManager/Skill-ContextManager start",
+    );
+  }
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: res.statusText }));
     throw new Error(err.error || "API Error");
   }
   return res.json();
+}
+
+async function showGitSyncDialog() {
+  try {
+    const data = await api("/api/git/status");
+    const changedPreview =
+      data.changes.length === 0
+        ? '<div style="font-size:12px;color:var(--overlay0);">当前没有检测到技能库变更。</div>'
+        : `<div style="max-height:180px;overflow:auto;border:1px solid var(--surface0);border-radius:6px;padding:8px;font-size:12px;background:var(--mantle);">
+            ${data.changes
+              .map(
+                (c) =>
+                  `<div><code>${escapeHtml(c.status || "??")}</code> ${escapeHtml(c.file)}</div>`,
+              )
+              .join("")}
+          </div>`;
+
+    showDialog(`
+      <h3>Git 提交与推送</h3>
+      <p style="font-size:12px;color:var(--subtext0);margin-bottom:8px;">仓库：<code>${escapeHtml(data.repo_root)}</code></p>
+      <p style="font-size:12px;color:var(--subtext0);margin-bottom:8px;">分支：<code>${escapeHtml(data.branch)}</code></p>
+      <p style="font-size:12px;color:var(--subtext0);margin-bottom:12px;">远程：<code>${escapeHtml(data.remote || "未配置 origin")}</code></p>
+      ${changedPreview}
+      <input type="text" id="git-commit-message" placeholder="提交说明，例如：feat: 同步新技能" style="margin-top:12px;" />
+      <input type="text" id="git-target-branch" placeholder="目标分支（默认当前分支）" value="${escapeAttr(data.branch || "")}" />
+      <div class="dialog-actions">
+        <button class="btn" onclick="closeDialog()">取消</button>
+        <button class="btn" onclick="gitCommitAndMaybePush(false)">仅提交</button>
+        <button class="btn btn-primary" onclick="gitCommitAndMaybePush(true)">提交并推送</button>
+      </div>
+    `);
+  } catch (e) {
+    showToast("获取 Git 状态失败：" + e.message, "error");
+  }
+}
+
+async function gitCommitAndMaybePush(push) {
+  const message = document.getElementById("git-commit-message")?.value?.trim();
+  const branch = document.getElementById("git-target-branch")?.value?.trim();
+
+  try {
+    const result = await api("/api/git/commit-push", "POST", {
+      message,
+      push,
+      branch,
+    });
+
+    closeDialog();
+
+    if (result.committed && result.pushed) {
+      showToast(
+        `已提交并推送：${(result.commit_hash || "").slice(0, 8)} (${result.branch})`,
+        "success",
+      );
+    } else if (result.committed) {
+      showToast(
+        `已提交：${(result.commit_hash || "").slice(0, 8)} (${result.branch})`,
+        "success",
+      );
+    } else if (result.pushed) {
+      showToast(`已推送分支：${result.branch}`, "success");
+    } else {
+      showToast("没有可提交的技能库变更", "info");
+    }
+  } catch (e) {
+    showToast("Git 操作失败：" + e.message, "error");
+  }
 }
 
 // ════════════════════════════════════════════ TOAST ══════════════════════════════
@@ -75,758 +174,664 @@ document.getElementById("dialog-overlay").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) closeDialog();
 });
 
-// ════════════════════════════════════════════ SETTINGS PROFILES ══════════════════════════════
+// ══════════════════════════════ LIBRARY PANEL ══════════════════════════════
 
-async function loadSettingsProfilesList() {
-  try {
-    const profiles = await api("/api/settings-profiles");
-    const dropdown = document.getElementById("settings-profile-dropdown");
-    const currentValue = dropdown.value;
+function buildFolderQuery(folder = currentLibraryFolder) {
+  return folder ? `?folder=${encodeURIComponent(folder)}` : "";
+}
 
-    // Keep the first option (placeholder)
-    dropdown.innerHTML =
-      '<option value="">-- Select Settingsprofile --</option>';
+function skillFavoriteKey(name, folder = currentLibraryFolder) {
+  const scope = folder || "__root__";
+  return `skill-${scope}/${name}`;
+}
 
-    profiles.forEach((profile) => {
-      const option = document.createElement("option");
-      option.value = profile.name;
-      option.textContent = profile.name;
-      dropdown.appendChild(option);
+function getSkillOrderScopeKey(folder = currentLibraryFolder) {
+  return folder || "__root__";
+}
+
+function syncSkillOrderForFolder(folder = currentLibraryFolder, skills = []) {
+  const key = getSkillOrderScopeKey(folder);
+  const names = skills.map((s) => s.name);
+  const current = Array.isArray(skillOrder[key]) ? skillOrder[key] : [];
+  const kept = current.filter((name) => names.includes(name));
+  const appended = names.filter((name) => !kept.includes(name));
+  skillOrder[key] = [...kept, ...appended];
+  localStorage.setItem("library-skill-order", JSON.stringify(skillOrder));
+  return skillOrder[key];
+}
+
+function getDirectChildFolders(parent = currentLibraryFolder) {
+  const base = parent ? `${parent}/` : "";
+  return libraryFolders
+    .filter((folder) => {
+      if (!parent) return !folder.includes("/");
+      if (!folder.startsWith(base)) return false;
+      const rest = folder.slice(base.length);
+      return !!rest && !rest.includes("/");
+    })
+    .map((fullPath) => ({
+      fullPath,
+      name: parent ? fullPath.slice(base.length) : fullPath,
+    }))
+    .sort((a, b) => {
+      const aUngrouped = a.fullPath === UNGROUPED_FOLDER;
+      const bUngrouped = b.fullPath === UNGROUPED_FOLDER;
+      if (aUngrouped !== bUngrouped) return aUngrouped ? 1 : -1;
+      return getFolderDisplayName(a.name).localeCompare(getFolderDisplayName(b.name));
     });
+}
 
-    // Restore selection if it still exists
-    if (currentValue && profiles.some((p) => p.name === currentValue)) {
-      dropdown.value = currentValue;
-    }
+function getFolderDisplayName(folder) {
+  return folder === UNGROUPED_FOLDER ? "未分组" : folder;
+}
 
-    updateProfileButtonsState();
-  } catch (e) {
-    console.error("Failed to load settings profiles:", e);
+function persistLibraryTreeExpanded() {
+  localStorage.setItem(
+    "library-folder-tree-expanded",
+    JSON.stringify(Array.from(libraryTreeExpanded)),
+  );
+}
+
+function expandLibraryFolderAncestors(folderPath) {
+  const parts = String(folderPath || "").split("/").filter(Boolean);
+  let current = "";
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    current = current ? `${current}/${parts[i]}` : parts[i];
+    libraryTreeExpanded.add(current);
   }
 }
 
-function updateProfileButtonsState() {
-  const dropdown = document.getElementById("settings-profile-dropdown");
-  const deleteBtn = document.getElementById("delete-profile-btn");
-  const saveBtn = document.getElementById("save-profile-btn");
-  const hasSelection = !!dropdown.value;
+function remapFolderScopedClientState(oldFolder, newFolder) {
+  if (!oldFolder || !newFolder || oldFolder === newFolder) return;
+  const oldPrefix = `${oldFolder}/`;
 
-  deleteBtn.style.display = hasSelection ? "inline-flex" : "none";
-  saveBtn.disabled = !hasSelection;
+  const nextExpanded = new Set();
+  Array.from(libraryTreeExpanded).forEach((folderPath) => {
+    if (folderPath === oldFolder) {
+      nextExpanded.add(newFolder);
+      return;
+    }
+    if (folderPath.startsWith(oldPrefix)) {
+      nextExpanded.add(`${newFolder}${folderPath.slice(oldFolder.length)}`);
+      return;
+    }
+    nextExpanded.add(folderPath);
+  });
+  libraryTreeExpanded = nextExpanded;
+  persistLibraryTreeExpanded();
+
+  const nextOrder = {};
+  Object.entries(skillOrder || {}).forEach(([scope, order]) => {
+    if (scope === oldFolder) {
+      nextOrder[newFolder] = order;
+      return;
+    }
+    if (scope.startsWith(oldPrefix)) {
+      nextOrder[`${newFolder}${scope.slice(oldFolder.length)}`] = order;
+      return;
+    }
+    nextOrder[scope] = order;
+  });
+  skillOrder = nextOrder;
+  localStorage.setItem("library-skill-order", JSON.stringify(skillOrder));
+
+  const nextFav = {};
+  Object.entries(favorites || {}).forEach(([key, value]) => {
+    if (!key.startsWith("skill-")) {
+      nextFav[key] = value;
+      return;
+    }
+    const raw = key.slice(6);
+    const splitAt = raw.lastIndexOf("/");
+    if (splitAt < 0) {
+      nextFav[key] = value;
+      return;
+    }
+    const scope = raw.slice(0, splitAt);
+    const name = raw.slice(splitAt + 1);
+    if (scope === oldFolder) {
+      nextFav[`skill-${newFolder}/${name}`] = value;
+      return;
+    }
+    if (scope.startsWith(oldPrefix)) {
+      const mappedScope = `${newFolder}${scope.slice(oldFolder.length)}`;
+      nextFav[`skill-${mappedScope}/${name}`] = value;
+      return;
+    }
+    nextFav[key] = value;
+  });
+  favorites = nextFav;
+  localStorage.setItem("library-favorites", JSON.stringify(favorites));
 }
 
-function showNewSettingsProfileDialog() {
+function pruneFolderScopedClientState(folder) {
+  if (!folder) return;
+  const prefix = `${folder}/`;
+
+  libraryTreeExpanded = new Set(
+    Array.from(libraryTreeExpanded).filter(
+      (folderPath) => folderPath !== folder && !folderPath.startsWith(prefix),
+    ),
+  );
+  persistLibraryTreeExpanded();
+
+  const nextOrder = {};
+  Object.entries(skillOrder || {}).forEach(([scope, order]) => {
+    if (scope === folder || scope.startsWith(prefix)) return;
+    nextOrder[scope] = order;
+  });
+  skillOrder = nextOrder;
+  localStorage.setItem("library-skill-order", JSON.stringify(skillOrder));
+
+  const nextFav = {};
+  Object.entries(favorites || {}).forEach(([key, value]) => {
+    if (!key.startsWith("skill-")) {
+      nextFav[key] = value;
+      return;
+    }
+    const raw = key.slice(6);
+    const splitAt = raw.lastIndexOf("/");
+    if (splitAt < 0) {
+      nextFav[key] = value;
+      return;
+    }
+    const scope = raw.slice(0, splitAt);
+    if (scope === folder || scope.startsWith(prefix)) return;
+    nextFav[key] = value;
+  });
+  favorites = nextFav;
+  localStorage.setItem("library-favorites", JSON.stringify(favorites));
+}
+
+function updateLibraryFolderLabel() {
+  const text = currentLibraryFolder
+    ? `当前目录：${getFolderDisplayName(currentLibraryFolder)}`
+    : "当前目录：未选择";
+  const topBadge = document.getElementById("top-current-folder-badge");
+  if (topBadge) topBadge.textContent = text;
+}
+
+function showFolderUploadDialog(folderPath) {
+  const folder = String(folderPath || "").trim();
+  if (!folder) return;
   showDialog(`
-    <h3>New Settingsprofile</h3>
-    <p style="font-size: 12px; color: var(--overlay0); margin-bottom: 12px;">
-      Create a new profile from current context cells and skills configuration
-    </p>
-    <input type="text" id="profile-name" placeholder="Profile name..." autofocus
-           onkeydown="if(event.key==='Enter') createNewSettingsProfile()">
+    <h3>上传技能到目录</h3>
+    <p style="font-size:12px;color:var(--overlay0);margin-bottom:10px;">目标目录：<code>${escapeHtml(folder)}</code></p>
+    <div class="btn-group">
+      <button class="btn btn-sm" onclick="startUploadToFolder('${escapeAttr(folder)}','folder')">📂 文件夹</button>
+      <button class="btn btn-sm" onclick="startUploadToFolder('${escapeAttr(folder)}','zip')">📦 ZIP</button>
+      <button class="btn btn-sm" onclick="startUploadToFolder('${escapeAttr(folder)}','github')">🐙 GitHub</button>
+      <button class="btn btn-sm" onclick="startUploadToFolder('${escapeAttr(folder)}','skillssh')">⚡ Skills.sh</button>
+    </div>
     <div class="dialog-actions">
-      <button class="btn" onclick="closeDialog()">Cancel</button>
-      <button class="btn btn-primary" onclick="createNewSettingsProfile()">Create</button>
+      <button class="btn" onclick="closeDialog()">关闭</button>
     </div>
   `);
-  setTimeout(() => document.getElementById("profile-name")?.focus(), 100);
 }
 
-async function createNewSettingsProfile() {
-  const input = document.getElementById("profile-name");
-  const name = input?.value?.trim();
-  if (!name) return showToast("Please enter a profile name", "error");
-
-  try {
-    // Get current contexts data to save
-    const profileData = {
-      name,
-      contexts: contexts.map((ctx) => ({
-        name: ctx.name,
-        enabled: ctx.enabled !== false,
-        skills: ctx.skills || {},
-      })),
-    };
-
-    await api("/api/settings-profiles", "POST", profileData);
-    closeDialog();
-    showToast(`Settingsprofile "${name}" created`, "success");
-    await loadSettingsProfilesList();
-
-    // Select the newly created profile
-    const dropdown = document.getElementById("settings-profile-dropdown");
-    dropdown.value = name;
-    updateProfileButtonsState();
-  } catch (e) {
-    showToast(e.message, "error");
-  }
+function startUploadToFolder(folderPath, action) {
+  const folder = String(folderPath || "").trim();
+  if (!folder) return;
+  uploadTargetFolder = folder;
+  closeDialog();
+  changeLibraryFolder(folder);
+  if (action === "folder") return triggerFolderImport(folder);
+  if (action === "zip") return triggerZipImport(folder);
+  if (action === "github") return showGithubImportDialog();
+  if (action === "skillssh") return showSkillsShImportDialog();
 }
 
-async function saveCurrentSettingsProfile() {
-  const dropdown = document.getElementById("settings-profile-dropdown");
-  const name = dropdown.value;
+function renderLibraryFolderTree() {
+  const container = document.getElementById("library-folder-tree");
+  if (!container) return;
 
-  if (!name) {
-    return showToast("Please select a profile to save", "error");
-  }
-
-  try {
-    // Get current contexts data to save
-    const profileData = {
-      name,
-      contexts: contexts.map((ctx) => ({
-        name: ctx.name,
-        enabled: ctx.enabled !== false,
-        skills: ctx.skills || {},
-      })),
-    };
-
-    await api("/api/settings-profiles", "POST", profileData);
-    showToast(`Settingsprofile "${name}" saved`, "success");
-  } catch (e) {
-    showToast(e.message, "error");
-  }
-}
-
-function updateProfileButtonsState() {
-  const dropdown = document.getElementById("settings-profile-dropdown");
-  const deleteBtn = document.getElementById("delete-profile-btn");
-  const saveBtn = document.getElementById("save-profile-btn");
-  const hasSelection = !!dropdown.value;
-
-  deleteBtn.style.display = hasSelection ? "inline-flex" : "none";
-  saveBtn.disabled = !hasSelection;
-}
-
-async function loadSettingsProfile(profileName) {
-  if (!profileName) {
-    updateProfileButtonsState();
-    return;
-  }
-
-  if (
-    !confirm(
-      `Load settings profile "${profileName}"? This will apply the saved settings to your contexts and skills.`,
-    )
-  ) {
-    document.getElementById("settings-profile-dropdown").value = "";
-    updateProfileButtonsState();
-    return;
-  }
-
-  try {
-    const profile = await api(
-      `/api/settings-profiles/${encodeURIComponent(profileName)}`,
-    );
-
-    // Apply profile settings to contexts
-    for (const ctxData of profile.contexts) {
-      const context = contexts.find((c) => c.name === ctxData.name);
-      if (context) {
-        // Update context enabled state
-        if (context.enabled !== ctxData.enabled) {
-          await api(
-            `/api/contexts/${encodeURIComponent(ctxData.name)}/toggle`,
-            "PATCH",
-            { enabled: ctxData.enabled },
-          );
-          context.enabled = ctxData.enabled;
-        }
-
-        // Update skills settings for this context
-        if (ctxData.skills) {
-          for (const [skillName, skillSettings] of Object.entries(
-            ctxData.skills,
-          )) {
-            if (
-              skillSettings.enabled !== undefined ||
-              skillSettings.mode !== undefined
-            ) {
-              await api(
-                `/api/contexts/${encodeURIComponent(ctxData.name)}/skills/${encodeURIComponent(skillName)}/toggle`,
-                "PATCH",
-                {
-                  enabled: skillSettings.enabled,
-                  mode: skillSettings.mode,
-                },
-              );
-            }
-          }
-
-          // Update local context skills data
-          context.skills = { ...context.skills, ...ctxData.skills };
-        }
-      }
-    }
-
-    // Refresh the UI
-    await loadContexts();
-    if (selectedContext) {
-      await loadContextSkills(selectedContext);
-    }
-
-    updateProfileButtonsState();
-    showToast(`Settingsprofile "${profileName}" loaded`, "success");
-  } catch (e) {
-    showToast("Failed to load profile: " + e.message, "error");
-    document.getElementById("settings-profile-dropdown").value = "";
-    updateProfileButtonsState();
-  }
-}
-
-async function deleteSettingsProfile() {
-  const dropdown = document.getElementById("settings-profile-dropdown");
-  const profileName = dropdown.value;
-  if (!profileName) return;
-
-  if (!confirm(`Delete settings profile "${profileName}"?`)) return;
-
-  try {
-    await api(
-      `/api/settings-profiles/${encodeURIComponent(profileName)}`,
-      "DELETE",
-    );
-    showToast(`Settingsprofile "${profileName}" deleted`, "success");
-    dropdown.value = "";
-    await loadSettingsProfilesList();
-    updateProfileButtonsState();
-  } catch (e) {
-    showToast("Failed to delete profile: " + e.message, "error");
-  }
-}
-
-// ════════════════════════════════════════════ SKILLHUB MANAGEMENT ══════════════════════════════
-
-async function loadSkillHubs() {
-  try {
-    const data = await api("/api/skillhubs");
-    const dropdown = document.getElementById("skillhub-dropdown");
-    const deleteBtn = document.getElementById("delete-skillhub-btn");
-
-    // Clear existing options except the placeholder
-    dropdown.innerHTML = '<option value="">-- Select SkillHub --</option>';
-
-    // Add hubs
-    data.hubs.forEach((hubName) => {
-      const option = document.createElement("option");
-      option.value = hubName;
-      option.textContent = hubName;
-      if (hubName === data.active_hub) {
-        option.selected = true;
-      }
-      dropdown.appendChild(option);
-    });
-
-    // Show/hide delete button (only show if there are multiple hubs)
-    deleteBtn.style.display = data.hubs.length > 1 ? "inline-flex" : "none";
-  } catch (e) {
-    console.error("Failed to load skillhubs:", e);
-  }
-}
-
-function showNewSkillHubDialog() {
-  showDialog(`
-    <h3>Create New SkillHub</h3>
-    <p style="font-size: 12px; color: var(--overlay0); margin-bottom: 12px;">
-      Create a completely new isolated workspace with empty skills and contexts
-    </p>
-    <input type="text" id="skillhub-name" placeholder="SkillHub name..." autofocus
-           onkeydown="if(event.key==='Enter') createNewSkillHub()">
-    <div class="dialog-actions">
-      <button class="btn" onclick="closeDialog()">Cancel</button>
-      <button class="btn btn-primary" onclick="createNewSkillHub()">Create</button>
-    </div>
-  `);
-  setTimeout(() => document.getElementById("skillhub-name")?.focus(), 100);
-}
-
-async function createNewSkillHub() {
-  const input = document.getElementById("skillhub-name");
-  const name = input?.value?.trim();
-  if (!name) return showToast("Please enter a SkillHub name", "error");
-
-  try {
-    await api("/api/skillhubs", "POST", { name });
-    closeDialog();
-    showToast(`SkillHub "${name}" created`, "success");
-    await loadSkillHubs();
-  } catch (e) {
-    showToast(e.message, "error");
-  }
-}
-
-async function switchSkillHub(hubName) {
-  if (!hubName) return;
-
-  if (
-    !confirm(
-      `Switch to SkillHub "${hubName}"? The page will refresh to load the new workspace.`,
-    )
-  ) {
-    await loadSkillHubs(); // Reset dropdown
-    return;
-  }
-
-  try {
-    await api("/api/skillhubs/switch", "POST", { name: hubName });
-    showToast(`Switched to "${hubName}". Refreshing...`, "success");
-    // Reload the page to load the new hub's data
-    setTimeout(() => window.location.reload(), 1000);
-  } catch (e) {
-    showToast(e.message, "error");
-    await loadSkillHubs(); // Reset dropdown
-  }
-}
-
-async function deleteCurrentSkillHub() {
-  const dropdown = document.getElementById("skillhub-dropdown");
-  const hubName = dropdown.value;
-
-  if (!hubName) return;
-
-  if (
-    !confirm(
-      `Delete SkillHub "${hubName}"? This will permanently delete all skills, contexts, and settings in this hub. This cannot be undone.`,
-    )
-  )
-    return;
-
-  try {
-    await api(`/api/skillhubs/${encodeURIComponent(hubName)}`, "DELETE");
-    showToast(`SkillHub "${hubName}" deleted`, "success");
-    await loadSkillHubs();
-  } catch (e) {
-    showToast(e.message, "error");
-  }
-}
-
-// ════════════════════════════════════════════ CONTEXTS ══════════════════════════════
-
-async function loadContexts() {
-  try {
-    contexts = await api("/api/contexts");
-    renderContexts();
-  } catch (e) {
-    showToast("Failed to load contexts: " + e.message, "error");
-  }
-}
-
-function renderContexts() {
-  const list = document.getElementById("context-list");
-  const searchInput = document.getElementById("context-search").value.trim();
-  const searchTerms = searchInput ? searchInput.split(/\s+/).filter(Boolean) : [];
-
-  const filtered = contexts.filter((ctx) => {
-    const nameMatch = smartMatch(ctx.name, searchTerms);
-    const descMatch = smartMatch(ctx.description || '', searchTerms);
-    return !searchTerms.length || nameMatch || descMatch;
+  const searchText = (document.getElementById("library-search")?.value || "").trim();
+  const searching = !!searchText;
+  const showGlobalResults = searching || libraryFavFilter;
+  const filteredGlobalSkills = showGlobalResults
+    ? applyFilters(libraryAllSkills, { globalMode: true })
+    : [];
+  const allSkillsByFolder = new Map();
+  libraryAllSkills.forEach((skill) => {
+    const folder = skill.folder || "";
+    if (!allSkillsByFolder.has(folder)) allSkillsByFolder.set(folder, []);
+    allSkillsByFolder.get(folder).push(skill);
+  });
+  const filteredSkillsByFolder = new Map();
+  filteredGlobalSkills.forEach((skill) => {
+    const folder = skill.folder || currentLibraryFolder || "";
+    if (!filteredSkillsByFolder.has(folder)) filteredSkillsByFolder.set(folder, []);
+    filteredSkillsByFolder.get(folder).push(skill);
+  });
+  const currentFolderFilteredSkills = applyFilters(librarySkills, {
+    globalMode: false,
   });
 
-  if (filtered.length === 0) {
-    list.innerHTML = `
-      <div class="skill-empty-state">
-        <div class="empty-icon">📋</div>
-        <p>${searchInput ? "No matching contexts" : "No contexts yet"}</p>
-        <p class="hint">${searchInput ? "Try a different search" : 'Click "+ New Context" to create one'}</p>
-      </div>`;
-    document.getElementById("context-status").textContent =
-      `${contexts.length} contexts`;
-    return;
+  const matchedFolders = new Set();
+  if (showGlobalResults) {
+    for (const folder of filteredSkillsByFolder.keys()) {
+      const parts = String(folder).split("/").filter(Boolean);
+      let current = "";
+      for (const part of parts) {
+        current = current ? `${current}/${part}` : part;
+        matchedFolders.add(current);
+      }
+    }
   }
 
-  list.innerHTML = filtered
-    .map((ctx) => {
-      const isActive = selectedContext === ctx.name;
-      const isEnabled = ctx.enabled !== false;
+  const renderSkillNode = (skill, activeFolder = false) => {
+    const skillFolder = skill.folder || currentLibraryFolder;
+    const hasDescription =
+      skill.hasDescription !== undefined ? skill.hasDescription : true;
+    const missingDescClass = hasDescription ? "" : "missing-description";
+    const isFav = favorites[skillFavoriteKey(skill.name, skillFolder)];
+    const canReorder = !showGlobalResults && activeFolder;
+    const descriptionText = (skill.description || "").trim();
+    const descHtml = descriptionText
+      ? `<div class="library-tree-skill-desc">${escapeHtml(descriptionText)}</div>`
+      : `<div class="library-tree-skill-desc missing">无描述</div>`;
 
-      return `
-      <div class="item-card ${isActive ? "active" : ""} ${!isEnabled ? "disabled" : ""}"
-           onclick="selectContext('${escapeAttr(ctx.name)}')"
-           ondragover="onDragOver(event)"
-           ondrop="onDrop(event, '${escapeAttr(ctx.name)}')"
-           data-context="${escapeAttr(ctx.name)}">
-        <div class="item-card-info">
-          <div class="item-card-name">${escapeHtml(ctx.name)}</div>
-        </div>
-        <div class="item-card-toggles" onclick="event.stopPropagation()">
-          <div class="toggle-switch" title="Enable / Disable">
-            <input type="checkbox" id="ctx-enable-${escapeAttr(ctx.name)}" ${isEnabled ? "checked" : ""}
-                   onchange="toggleContext('${escapeAttr(ctx.name)}', 'enabled', this.checked)">
-            <label class="toggle-slider" for="ctx-enable-${escapeAttr(ctx.name)}"></label>
+    let canMoveUp = false;
+    let canMoveDown = false;
+    if (canReorder) {
+      const order = syncSkillOrderForFolder(currentLibraryFolder, librarySkills);
+      const idx = order.indexOf(skill.name);
+      canMoveUp = idx > 0;
+      canMoveDown = idx >= 0 && idx < order.length - 1;
+    }
+
+    return `
+      <div class="library-tree-skill ${missingDescClass}"
+           ondblclick="openSkillEditor('${escapeAttr(skill.name)}', '${escapeAttr(skillFolder)}')"
+           title="${hasDescription ? "双击编辑技能" : "frontmatter 缺少 description"}">
+        <div class="library-tree-skill-main">
+          <span class="fav-star ${isFav ? 'active' : ''}" onclick="event.stopPropagation(); toggleFavorite('${escapeAttr(skill.name)}', '${escapeAttr(skillFolder)}')">${isFav ? '★' : '☆'}</span>
+          <div class="library-tree-skill-actions library-tree-skill-actions-inline">
+            ${
+              canReorder
+                ? `<button class="btn btn-icon btn-sm" onclick="event.stopPropagation(); moveSkillOrder('${escapeAttr(skill.name)}', -1)" title="上移" ${canMoveUp ? "" : "disabled"}>↑</button>
+                   <button class="btn btn-icon btn-sm" onclick="event.stopPropagation(); moveSkillOrder('${escapeAttr(skill.name)}', 1)" title="下移" ${canMoveDown ? "" : "disabled"}>↓</button>`
+                : ""
+            }
+            <button class="btn btn-icon btn-sm" onclick="event.stopPropagation(); downloadLibrarySkill('${escapeAttr(skill.name)}', '${escapeAttr(skillFolder)}')" title="下载 ZIP">⬇️</button>
+            <button class="btn btn-icon btn-sm" onclick="event.stopPropagation(); deleteLibrarySkill('${escapeAttr(skill.name)}', '${escapeAttr(skillFolder)}')" title="删除技能">🗑</button>
+          </div>
+          <div class="library-tree-skill-content">
+            <div class="library-tree-skill-line">
+              <span class="library-tree-skill-name">🧩 ${escapeHtml(skill.name)}</span>
+              ${
+                showGlobalResults
+                  ? `<span class="library-tree-skill-folder">${escapeHtml(getFolderDisplayName(skillFolder))}</span>`
+                  : ""
+              }
+            </div>
+            ${descHtml}
           </div>
         </div>
-        <div class="item-card-actions">
-           <button class="btn btn-icon btn-sm" onclick="event.stopPropagation(); deleteContext('${escapeAttr(ctx.name)}')" title="Delete Context">🗑</button>
+      </div>
+    `;
+  };
+
+  if (libraryFolders.length === 0) {
+    container.innerHTML = `
+      <div class="library-tree-empty">
+        <div>还没有目录</div>
+        <button class="btn btn-sm btn-primary" onclick="showNewLibraryFolderDialog('')">+ 新建目录</button>
+      </div>`;
+    return;
+  }
+
+  if (showGlobalResults && filteredGlobalSkills.length === 0) {
+    container.innerHTML = `
+      <div class="library-tree-header">
+        <span>目录树</span>
+        <div class="library-tree-header-actions">
+          <button class="btn btn-sm tree-root-add" onclick="showNewLibraryFolderDialog('')" title="新建顶级目录">+ 顶级目录</button>
         </div>
+      </div>
+      <div class="library-tree-empty">
+        <div>没有匹配的技能</div>
       </div>`;
-    })
-    .join("");
-
-  document.getElementById("context-status").textContent =
-    `${contexts.length} contexts`;
-}
-
-function filterContexts() {
-  renderContexts();
-}
-
-async function selectContext(name) {
-  selectedContext = name;
-  renderContexts();
-  await loadContextSkills(name);
-}
-
-async function toggleContext(name, field, value) {
-  try {
-    const body = {};
-    body[field] = value;
-    await api(
-      `/api/contexts/${encodeURIComponent(name)}/toggle`,
-      "PATCH",
-      body,
-    );
-    const ctx = contexts.find((c) => c.name === name);
-    if (ctx) ctx[field] = value;
-    renderContexts(); // update styling
-  } catch (e) {
-    showToast("Failed to update: " + e.message, "error");
-  }
-}
-
-function showNewContextDialog() {
-  showDialog(`
-    <h3>Create New Context</h3>
-    <input type="text" id="new-context-name" placeholder="Context name..." autofocus
-           onkeydown="if(event.key==='Enter') createContext()">
-    <div class="dialog-actions">
-      <button class="btn" onclick="closeDialog()">Cancel</button>
-      <button class="btn btn-primary" onclick="createContext()">Create</button>
-    </div>
-  `);
-  setTimeout(() => document.getElementById("new-context-name")?.focus(), 100);
-}
-
-async function createContext() {
-  const input = document.getElementById("new-context-name");
-  const name = input?.value?.trim();
-  if (!name) return showToast("Please enter a name", "error");
-
-  try {
-    await api("/api/contexts", "POST", { name });
-    closeDialog();
-    showToast(`Context "${name}" created`, "success");
-    await loadContexts();
-    selectContext(name);
-  } catch (e) {
-    showToast(e.message, "error");
-  }
-}
-
-async function deleteContext(name) {
-  if (!confirm(`Delete context "${name}" and all its files?`)) return;
-  try {
-    await api(`/api/contexts/${encodeURIComponent(name)}`, "DELETE");
-    showToast(`Context "${name}" deleted`, "success");
-    if (selectedContext === name) {
-      selectedContext = null;
-      renderSkillsPanel();
-    }
-    await loadContexts();
-  } catch (e) {
-    showToast("Failed to delete: " + e.message, "error");
-  }
-}
-
-// ════════════════════════════════ CONTEXT SKILLS (Right Panel) ══════════════════════════════
-
-async function loadContextSkills(contextName) {
-  const title = document.getElementById("skills-panel-title");
-  title.textContent = "Context cell: " + contextName;
-
-  try {
-    // Load both skills and workflows for the context
-    [contextSkills, contextWorkflows] = await Promise.all([
-      api(`/api/contexts/${encodeURIComponent(contextName)}/skills`),
-      api(`/api/contexts/${encodeURIComponent(contextName)}/workflows`),
-    ]);
-    renderSkillsPanel();
-  } catch (e) {
-    showToast("Failed to load skills/workflows: " + e.message, "error");
-  }
-}
-
-function renderSkillsPanel() {
-  const list = document.getElementById("skills-list");
-  const status = document.getElementById("skills-status");
-
-  if (!selectedContext) {
-    list.innerHTML = `
-      <div class="skill-empty-state">
-        <div class="empty-icon">📦</div>
-        <p>Context cell not selected</p>
-        <p class="hint">Click a Context cell in the middle panel to view its skills</p>
-      </div>`;
-    status.innerHTML = "";
     return;
   }
 
-  // Combine skills and workflows for display
-  const allItems = [
-    ...contextSkills.map((item) => ({ ...item, type: "skill" })),
-    ...contextWorkflows.map((item) => ({ ...item, type: "workflow" })),
-  ];
+  const renderNodes = (parent = "", depth = 0) => {
+    const children = getDirectChildFolders(parent).filter((folder) => {
+      if (!showGlobalResults) return true;
+      return matchedFolders.has(folder.fullPath);
+    });
 
-  if (allItems.length === 0) {
-    list.innerHTML = `
-      <div class="skill-empty-state">
-        <div class="empty-icon">🧩</div>
-        <p>No skills or workflows here</p>
-        <p class="hint">Drag a skill or workflow from the library or use the context menu to add one</p>
-      </div>`;
-    status.innerHTML = "0 items";
-    return;
-  }
+    return children
+      .map((folder) => {
+        const subFolders = getDirectChildFolders(folder.fullPath);
+        const subFoldersForView = showGlobalResults
+          ? subFolders.filter((sub) => matchedFolders.has(sub.fullPath))
+          : subFolders;
+        const canManageFolder = folder.fullPath !== UNGROUPED_FOLDER;
+        const hasChildren = subFoldersForView.length > 0;
+        const active = folder.fullPath === currentLibraryFolder;
+        let folderSkills = [];
+        if (showGlobalResults) {
+          folderSkills = filteredSkillsByFolder.get(folder.fullPath) || [];
+        } else {
+          folderSkills = active
+            ? currentFolderFilteredSkills
+            : (allSkillsByFolder.get(folder.fullPath) || []).slice();
+          if (!active) folderSkills.sort((a, b) => a.name.localeCompare(b.name));
+        }
+        const hasExpandableContent = hasChildren || folderSkills.length > 0;
+        const expanded = showGlobalResults
+          ? true
+          : hasExpandableContent && libraryTreeExpanded.has(folder.fullPath);
+        const showSkills = folderSkills.length > 0 && expanded;
 
-  let totalAlwaysLoadedTokens = 0;
-  let totalDynamicTokens = 0;
-  let enabledCount = 0;
-
-  list.innerHTML = allItems
-    .map((item) => {
-      const isEnabled = item.enabled !== false;
-      const isAlwaysLoaded = (item.mode || "always_loaded") === "always_loaded";
-      const icon = item.type === "skill" ? "🧩" : "⚙️";
-      const title = item.type === "skill" ? "skill" : "workflow";
-
-      if (isEnabled) {
-        enabledCount++;
-        if (isAlwaysLoaded) totalAlwaysLoadedTokens += item.tokens || 0;
-        else totalDynamicTokens += item.tokens || 0;
-      }
-
-      return `
-      <div class="skill-card ${!isEnabled ? "disabled" : ""} ${item.hasDescription === false ? "missing-description" : ""}"
-           ondblclick="item.type === 'skill' ? openSkillEditor('context', '${escapeAttr(selectedContext)}', '${escapeAttr(item.name)}') : openWorkflowEditorInContext('${escapeAttr(selectedContext)}', '${escapeAttr(item.name)}')"
-           title="Double-click to edit">
-        <div class="skill-card-header">
-          <div class="skill-card-icon">${icon}</div>
-          <div class="skill-card-info">
-            <div class="skill-card-title-row">
-              <span class="skill-card-name">${escapeHtml(item.name)}</span>
-              <span class="token-badge">${(item.tokens || 0).toLocaleString()} tks</span>
-              <div class="toggle-mode" title="Always = loaded by default, Dynamic = on-demand" onclick="event.stopPropagation()">
-                <input type="checkbox" id="${title}-mode-${escapeAttr(item.name)}" ${!isAlwaysLoaded ? "checked" : ""}
-                       onchange="toggleContextItem('${escapeAttr(selectedContext)}', '${escapeAttr(item.name)}', '${item.type}', 'mode', this.checked ? 'dynamic' : 'always_loaded')">
-                <label class="toggle-mode-slider" for="${title}-mode-${escapeAttr(item.name)}"><span></span></label>
+        return `
+          <div class="library-tree-node ${active ? "active" : ""}" style="--depth:${depth};">
+            <div class="library-tree-row" onclick="openLibraryFolder('${escapeAttr(folder.fullPath)}')" title="${escapeAttr(folder.fullPath)}">
+              ${
+                hasExpandableContent
+                  ? `<button class="btn btn-icon btn-sm tree-toggle" onclick="event.stopPropagation(); toggleLibraryFolderExpand('${escapeAttr(folder.fullPath)}')" title="${expanded ? "折叠" : "展开"}">${expanded ? "▾" : "▸"}</button>`
+                  : `<span class="tree-toggle-placeholder"></span>`
+              }
+              <span class="tree-folder-name">📁 ${escapeHtml(getFolderDisplayName(folder.name))}</span>
+              <div class="tree-folder-actions">
+                <button class="btn btn-icon btn-sm tree-add" onclick="event.stopPropagation(); showNewLibraryFolderDialog('${escapeAttr(folder.fullPath)}')" title="新增子目录">＋</button>
+                ${
+                  canManageFolder
+                    ? `<button class="btn btn-icon btn-sm tree-rename" onclick="event.stopPropagation(); showRenameLibraryFolderDialog('${escapeAttr(folder.fullPath)}')" title="重命名目录">✏️</button>
+                       <button class="btn btn-icon btn-sm tree-delete" onclick="event.stopPropagation(); showDeleteLibraryFolderDialog('${escapeAttr(folder.fullPath)}')" title="删除目录（含目录下技能）">🗑</button>`
+                    : ""
+                }
+                <button class="btn btn-sm tree-create-skill" onclick="event.stopPropagation(); showNewSkillDialogForFolder('${escapeAttr(folder.fullPath)}')" title="在该目录新增技能">新技能</button>
+                <button class="btn btn-sm tree-upload" onclick="event.stopPropagation(); showFolderUploadDialog('${escapeAttr(folder.fullPath)}')" title="上传技能到该目录">上传</button>
               </div>
             </div>
+            ${
+              expanded
+                ? `<div class="library-tree-children">
+                    ${
+                      showSkills
+                        ? `<div class="library-tree-skills">${folderSkills
+                            .map((skill) => renderSkillNode(skill, active))
+                            .join("")}</div>`
+                        : ""
+                    }
+                    ${hasChildren ? renderNodes(folder.fullPath, depth + 1) : ""}
+                  </div>`
+                : ""
+            }
           </div>
-        </div>
-        ${item.description ? `<div class="skill-card-desc">${escapeHtml(item.description)}</div>` : ""}
-        ${item.hasDescription === false ? `<div class="missing-desc-warning">description in frontmatter is missing</div>` : ""}
-        <div class="skill-card-toggles" onclick="event.stopPropagation()">
-          <div class="toggle-switch" title="Enable / Disable">
-            <input type="checkbox" id="${title}-enable-${escapeAttr(item.name)}" ${isEnabled ? "checked" : ""}
-                   onchange="toggleContextItem('${escapeAttr(selectedContext)}', '${escapeAttr(item.name)}', '${item.type}', 'enabled', this.checked)">
-            <label class="toggle-slider" for="${title}-enable-${escapeAttr(item.name)}"></label>
-          </div>
-        </div>
-        <div class="item-card-actions">
-           <button class="btn btn-icon btn-sm" onclick="event.stopPropagation(); removeContextItem('${escapeAttr(selectedContext)}', '${escapeAttr(item.name)}', '${item.type}')" title="Remove from Context">📤</button>
-        </div>
-      </div>`;
-    })
-    .join("");
+        `;
+      })
+      .join("");
+  };
 
-  status.innerHTML = `
-    <div class="stats-info">
-      <span class="stat-pill" title="Always Loaded Items">${totalAlwaysLoadedTokens.toLocaleString()} tokens (Always)</span>
-      <span class="stat-pill" title="Dynamic Items Available">${totalDynamicTokens.toLocaleString()} tokens (Dynamic)</span>
+  container.innerHTML = `
+    <div class="library-tree-header">
+      <span>目录树</span>
+      <div class="library-tree-header-actions">
+        <button class="btn btn-sm tree-root-add" onclick="showNewLibraryFolderDialog('')" title="新建顶级目录">+ 顶级目录</button>
+      </div>
+    </div>
+    <div class="library-tree-body">
+      ${renderNodes("", 0)}
     </div>
   `;
 }
 
-async function toggleContextItem(
-  contextName,
-  itemName,
-  itemType,
-  field,
-  value,
-) {
-  try {
-    const body = {};
-    body[field] = value;
+function updateLibraryWriteActions() {
+  const needsFolder = !currentLibraryFolder;
+  const folderRequiredIds = [
+    "library-new-btn",
+    "library-folder-btn",
+    "library-zip-btn",
+    "library-github-btn",
+    "library-skillssh-btn",
+  ];
 
-    let url;
-    if (itemType === "skill") {
-      url = `/api/contexts/${encodeURIComponent(contextName)}/skills/${encodeURIComponent(itemName)}/toggle`;
-    } else if (itemType === "workflow") {
-      url = `/api/contexts/${encodeURIComponent(contextName)}/workflows/${encodeURIComponent(itemName)}/toggle`;
+  folderRequiredIds.forEach((id) => {
+    const btn = document.getElementById(id);
+    if (!btn) return;
+    btn.disabled = needsFolder;
+  });
+}
+
+function ensureLibraryFolderSelectedForWrite(actionText = "操作") {
+  if (currentLibraryFolder) return true;
+  showToast(`请先进入一个目录再${actionText}`, "warning");
+  return false;
+}
+
+function openLibraryFolder(folder) {
+  changeLibraryFolder(folder || "");
+}
+
+function showNewSkillDialogForFolder(folderPath) {
+  const folder = String(folderPath || "").trim();
+  if (!folder) return;
+  changeLibraryFolder(folder);
+  showNewSkillDialog();
+}
+
+function toggleLibraryFolderExpand(folder) {
+  if (!folder) return;
+  if (libraryTreeExpanded.has(folder)) {
+    libraryTreeExpanded.delete(folder);
+  } else {
+    libraryTreeExpanded.add(folder);
+  }
+  persistLibraryTreeExpanded();
+  renderLibraryFolderTree();
+}
+
+async function loadLibraryFolders() {
+  try {
+    const data = await api("/api/skills/folders");
+    libraryFolders = (data.folders || []).sort((a, b) => a.localeCompare(b));
+    const previous = currentLibraryFolder;
+    if (previous && libraryFolders.includes(previous)) {
+      currentLibraryFolder = previous;
+    } else if (libraryFolders.length > 0) {
+      const firstBusinessFolder = libraryFolders.find(
+        (folder) => folder !== UNGROUPED_FOLDER,
+      );
+      currentLibraryFolder = firstBusinessFolder || libraryFolders[0];
+    } else {
+      currentLibraryFolder = "";
     }
 
-    await api(url, "PATCH", body);
-
-    // Update the corresponding array
-    let itemArray;
-    if (itemType === "skill") {
-      itemArray = contextSkills;
-    } else if (itemType === "workflow") {
-      itemArray = contextWorkflows;
-    }
-
-    const item = itemArray.find((i) => i.name === itemName);
-    if (item) item[field] = value;
-    renderSkillsPanel();
+    expandLibraryFolderAncestors(currentLibraryFolder);
+    persistLibraryTreeExpanded();
+    updateLibraryFolderLabel();
+    updateLibraryWriteActions();
+    renderLibraryFolderTree();
   } catch (e) {
-    showToast("Failed to update item: " + e.message, "error");
+    showToast("加载目录失败：" + e.message, "error");
   }
 }
 
-async function toggleSkill(contextName, skillName, field, value) {
-  try {
-    const body = {};
-    body[field] = value;
-    await api(
-      `/api/contexts/${encodeURIComponent(contextName)}/skills/${encodeURIComponent(skillName)}/toggle`,
-      "PATCH",
-      body,
-    );
-    const skill = contextSkills.find((s) => s.name === skillName);
-    if (skill) skill[field] = value;
-    renderSkillsPanel();
-  } catch (e) {
-    showToast("Failed to update skill: " + e.message, "error");
+function changeLibraryFolder(folder) {
+  currentLibraryFolder = folder || "";
+  // Clear previous folder skills immediately to avoid stale rows while loading.
+  librarySkills = [];
+  if (currentLibraryFolder) {
+    libraryTreeExpanded.add(currentLibraryFolder);
   }
+  expandLibraryFolderAncestors(currentLibraryFolder);
+  persistLibraryTreeExpanded();
+  updateLibraryFolderLabel();
+  updateLibraryWriteActions();
+  renderLibraryFolderTree();
+  loadLibrary();
 }
 
-async function deleteContextSkill(contextName, skillName) {
-  if (!confirm(`Remove skill "${skillName}" from this context?`)) return;
-  try {
-    await api(
-      `/api/contexts/${encodeURIComponent(contextName)}/skills/${encodeURIComponent(skillName)}`,
-      "DELETE",
-    );
-    showToast(`Skill deleted`, "success");
-    await loadContextSkills(contextName);
-  } catch (e) {
-    showToast(e.message, "error");
-  }
-}
-
-async function removeContextItem(contextName, itemName, itemType) {
-  const itemTypeDisplay = itemType === "skill" ? "skill" : "workflow";
-  if (
-    !confirm(
-      `Remove ${itemTypeDisplay} "${itemName}" from context "${contextName}"? This will only remove it from this context, not delete the library ${itemTypeDisplay}.`,
-    )
-  )
-    return;
-  try {
-    let url;
-    if (itemType === "skill") {
-      url = `/api/contexts/${encodeURIComponent(contextName)}/skills/${encodeURIComponent(itemName)}`;
-    } else if (itemType === "workflow") {
-      url = `/api/contexts/${encodeURIComponent(contextName)}/workflows/${encodeURIComponent(itemName)}`;
-    }
-
-    await api(url, "DELETE");
-    showToast(
-      `${itemTypeDisplay.charAt(0).toUpperCase() + itemTypeDisplay.slice(1)} removed from context`,
-      "success",
-    );
-    await loadContextSkills(contextName);
-  } catch (e) {
-    showToast(e.message, "error");
-  }
-}
-
-async function removeSkillFromContext(contextName, skillName) {
-  if (
-    !confirm(
-      `Remove skill "${skillName}" from context "${contextName}"? This will only remove it from this context, not delete the library skill.`,
-    )
-  )
-    return;
-  try {
-    await api(
-      `/api/contexts/${encodeURIComponent(contextName)}/skills/${encodeURIComponent(skillName)}`,
-      "DELETE",
-    );
-    showToast(`Skill removed from context`, "success");
-    await loadContextSkills(contextName);
-  } catch (e) {
-    showToast(e.message, "error");
-  }
-}
-
-function showAddSkillToContextDialog() {
+function showNewLibraryFolderDialog(parentFolder = currentLibraryFolder) {
+  const rawParent = String(parentFolder || "");
+  const parent = rawParent === UNGROUPED_FOLDER ? "" : rawParent;
+  const parentHint = parent
+    ? `<p style="font-size:12px;color:var(--overlay0);margin-bottom:10px;">父目录：<code>${escapeHtml(parent)}</code></p>`
+    : `<p style="font-size:12px;color:var(--overlay0);margin-bottom:10px;">将创建顶级目录</p>`;
   showDialog(`
-    <h3>Add Skill to "${escapeHtml(selectedContext)}"</h3>
-    <input type="text" id="new-skill-name" placeholder="Skill name..." autofocus
-           onkeydown="if(event.key==='Enter') addSkillToContext()">
+    <h3>新建技能目录</h3>
+    ${parentHint}
+    <input type="hidden" id="new-lib-folder-parent" value="${escapeAttr(parent)}">
+    <input type="text" id="new-lib-folder-name" placeholder="例如：company-internal" autofocus
+           onkeydown="if(event.key==='Enter') createLibraryFolder()">
     <div class="dialog-actions">
-      <button class="btn" onclick="closeDialog()">Cancel</button>
-      <button class="btn btn-primary" onclick="addSkillToContext()">Create</button>
+      <button class="btn" onclick="closeDialog()">取消</button>
+      <button class="btn btn-primary" onclick="createLibraryFolder()">创建</button>
     </div>
   `);
-  setTimeout(() => document.getElementById("new-skill-name")?.focus(), 100);
+  setTimeout(() => document.getElementById("new-lib-folder-name")?.focus(), 100);
 }
 
+async function createLibraryFolder() {
+  if (creatingLibraryFolder) return;
+  const input = document.getElementById("new-lib-folder-name");
+  const parent = document.getElementById("new-lib-folder-parent")?.value || "";
+  const folder = input?.value?.trim();
+  if (!folder) return showToast("请输入目录名", "error");
 
-async function openWorkflowEditorInContext(contextName, workflowName) {
-  editorSource = "context";
-  editorContext = contextName;
-  editorCurrentFile = null;
-  editorDirty = false;
-  editorExpandedFolders.clear();
-  editorExpandedFolders.add("");
-
-  document.getElementById("editor-skill-title").innerHTML =
-    `<span>${escapeHtml(contextName)}</span> / ⚙️ ${escapeHtml(workflowName)}`;
-
-  document.getElementById("skill-editor-modal").dataset.skillName =
-    workflowName;
-  document.getElementById("skill-editor-modal").dataset.sourceType = "workflow";
-
+  creatingLibraryFolder = true;
   try {
-    const url = `/api/contexts/${encodeURIComponent(contextName)}/workflows/${encodeURIComponent(workflowName)}/files`;
-    editorFiles = await api(url);
-    renderEditorFiles();
-  } catch (e) {
-    editorFiles = [];
-    renderEditorFiles();
-  }
-
-  resetEditorContent();
-  document.getElementById("skill-editor-modal").classList.add("active");
-}
-
-async function addSkillToContext() {
-  const input = document.getElementById("new-skill-name");
-  const name = input?.value?.trim();
-  if (!name) return showToast("Please enter a name", "error");
-
-  try {
-    await api(
-      `/api/contexts/${encodeURIComponent(selectedContext)}/skills`,
-      "POST",
-      { name },
-    );
+    const result = await api("/api/skills/folders", "POST", {
+      folder,
+      parent,
+    });
     closeDialog();
-    showToast(`Skill "${name}" created`, "success");
-    await loadContextSkills(selectedContext);
+    await loadLibraryFolders();
+    currentLibraryFolder = result.folder || "";
+    updateLibraryFolderLabel();
+    updateLibraryWriteActions();
+    renderLibraryFolderTree();
+    showToast(`目录「${currentLibraryFolder}」已创建`, "success");
+    await loadLibrary();
   } catch (e) {
-    showToast(e.message, "error");
+    showToast("创建目录失败：" + e.message, "error");
+  } finally {
+    creatingLibraryFolder = false;
   }
 }
 
-// ══════════════════════════════ LIBRARY PANEL ══════════════════════════════
+function showRenameLibraryFolderDialog(folderPath) {
+  const folder = String(folderPath || "").trim();
+  if (!folder || folder === UNGROUPED_FOLDER) return;
+  const currentName = folder.split("/").filter(Boolean).pop() || folder;
+  showDialog(`
+    <h3>重命名目录</h3>
+    <p style="font-size:12px;color:var(--overlay0);margin-bottom:10px;">当前目录：<code>${escapeHtml(folder)}</code></p>
+    <input type="hidden" id="rename-lib-folder-path" value="${escapeAttr(folder)}">
+    <input type="text" id="rename-lib-folder-name" value="${escapeAttr(currentName)}" autofocus
+           onkeydown="if(event.key==='Enter') renameLibraryFolder()">
+    <div class="dialog-actions">
+      <button class="btn" onclick="closeDialog()">取消</button>
+      <button class="btn btn-primary" onclick="renameLibraryFolder()">保存</button>
+    </div>
+  `);
+  setTimeout(() => {
+    const input = document.getElementById("rename-lib-folder-name");
+    input?.focus();
+    input?.select();
+  }, 100);
+}
+
+async function renameLibraryFolder() {
+  if (renamingLibraryFolder) return;
+  const folder = document.getElementById("rename-lib-folder-path")?.value?.trim();
+  const newName = document.getElementById("rename-lib-folder-name")?.value?.trim();
+  if (!folder) return;
+  if (!newName) return showToast("请输入新的目录名", "error");
+
+  renamingLibraryFolder = true;
+  try {
+    const result = await api("/api/skills/folders", "PATCH", {
+      folder,
+      newName,
+    });
+    const nextFolder = result.folder || folder;
+    remapFolderScopedClientState(folder, nextFolder);
+    if (currentLibraryFolder === folder || currentLibraryFolder.startsWith(`${folder}/`)) {
+      currentLibraryFolder = `${nextFolder}${currentLibraryFolder.slice(folder.length)}`;
+    }
+    closeDialog();
+    await loadLibraryFolders();
+    await loadLibrary();
+    showToast(`目录已重命名为「${getFolderDisplayName(nextFolder)}」`, "success");
+  } catch (e) {
+    showToast("重命名目录失败：" + e.message, "error");
+  } finally {
+    renamingLibraryFolder = false;
+  }
+}
+
+function showDeleteLibraryFolderDialog(folderPath) {
+  const folder = String(folderPath || "").trim();
+  if (!folder || folder === UNGROUPED_FOLDER) return;
+  showDialog(`
+    <h3>删除目录</h3>
+    <p style="font-size:12px;color:var(--overlay0);margin-bottom:10px;">目录：<code>${escapeHtml(folder)}</code></p>
+    <p style="font-size:12px;color:var(--red);line-height:1.5;">
+      将删除该目录及其所有子目录和技能文件，此操作不可恢复。
+    </p>
+    <input type="hidden" id="delete-lib-folder-path" value="${escapeAttr(folder)}">
+    <div class="dialog-actions">
+      <button class="btn" onclick="closeDialog()">取消</button>
+      <button class="btn btn-danger" onclick="confirmDeleteLibraryFolder()">确认删除</button>
+    </div>
+  `);
+}
+
+async function confirmDeleteLibraryFolder() {
+  if (deletingLibraryFolder) return;
+  const folder = document.getElementById("delete-lib-folder-path")?.value?.trim();
+  if (!folder) return;
+
+  deletingLibraryFolder = true;
+  try {
+    const result = await api(
+      `/api/skills/folders?folder=${encodeURIComponent(folder)}`,
+      "DELETE",
+    );
+    pruneFolderScopedClientState(folder);
+    if (currentLibraryFolder === folder || currentLibraryFolder.startsWith(`${folder}/`)) {
+      currentLibraryFolder = "";
+    }
+    closeDialog();
+    await loadLibraryFolders();
+    await loadLibrary();
+    const deletedCount = Number(result.deletedSkills || 0);
+    const deletedHint = deletedCount > 0 ? `，共删除 ${deletedCount} 个技能` : "";
+    showToast(`目录「${folder}」已删除${deletedHint}`, "success");
+  } catch (e) {
+    showToast("删除目录失败：" + e.message, "error");
+  } finally {
+    deletingLibraryFolder = false;
+  }
+}
 
 async function loadLibrary() {
+  const loadSeq = ++libraryLoadSeq;
+  const targetFolder = currentLibraryFolder;
   try {
-    librarySkills = await api("/api/skills");
+    if (!targetFolder) {
+      librarySkills = [];
+      libraryAllSkills = [];
+      if (loadSeq !== libraryLoadSeq) return;
+      renderLibrary();
+      return;
+    }
+    const [currentSkills, allSkills] = await Promise.all([
+      api(`/api/skills${buildFolderQuery(targetFolder)}`),
+      api("/api/skills/all"),
+    ]);
+    if (loadSeq !== libraryLoadSeq) return;
+    if (targetFolder !== currentLibraryFolder) return;
+    librarySkills = currentSkills;
+    libraryAllSkills = allSkills;
     renderLibrary();
   } catch (e) {
-    showToast("Failed to load library: " + e.message, "error");
+    if (loadSeq !== libraryLoadSeq) return;
+    showToast("加载技能库失败：" + e.message, "error");
   }
 }
 
@@ -844,30 +849,18 @@ function resetFiltersToNewest() {
   if (timeSelect) timeSelect.value = "all";
   
   libraryFavFilter = false;
-  libraryActiveFilter = null;
   
   const favBtn = document.getElementById("library-fav-btn");
-  const activeBtn = document.getElementById("library-active-btn");
   
   if (favBtn) {
     favBtn.textContent = '☆';
     favBtn.classList.remove('btn-primary');
   }
-  
-  if (activeBtn) {
-    activeBtn.classList.remove('btn-success', 'btn-warning');
-    activeBtn.classList.add('btn-icon');
-    activeBtn.title = 'Show active/inactive';
-  }
 }
 
 async function refreshLibraryWithNewest() {
   resetFiltersToNewest();
-  if (currentLibraryTab === "workflows") {
-    await loadWorkflows();
-  } else {
-    await loadLibrary();
-  }
+  await loadLibrary();
 }
 
 function smartMatch(text, searchTerms) {
@@ -884,25 +877,26 @@ function toggleLibrarySearchMode() {
   const btn = document.getElementById("library-search-mode");
   if (librarySearchInDesc) {
     btn.classList.add('active');
-    btn.title = 'Searching in descriptions (click to disable)';
+    btn.title = '描述搜索已开启（点击关闭）';
   } else {
     btn.classList.remove('active');
-    btn.title = 'Search in descriptions (click to enable)';
+    btn.title = '在描述中搜索（点击开启）';
   }
   filterLibrary();
 }
 
-function applyFilters(items, type = 'skill') {
+function applyFilters(items, options = {}) {
+  const { globalMode = false } = options;
   const { sort, time } = getLibraryFilters();
-  const searchInput = document.getElementById("library-search").value.trim();
+  const searchInput = document.getElementById("library-search")?.value?.trim() || "";
   const searchTerms = searchInput ? searchInput.split(/\s+/).filter(Boolean) : [];
-  const typeKey = type === 'workflow' ? 'workflow' : 'skill';
   
   // Smart search filter
   let filtered = items.filter((item) => {
     const nameMatch = smartMatch(item.name, searchTerms);
+    const folderMatch = smartMatch(item.folder || "", searchTerms);
     const descMatch = librarySearchInDesc && smartMatch(item.description || '', searchTerms);
-    return !searchTerms.length || nameMatch || descMatch;
+    return !searchTerms.length || nameMatch || folderMatch || descMatch;
   });
   
   // Time filter
@@ -923,42 +917,43 @@ function applyFilters(items, type = 'skill') {
   
   // Favorites filter
   if (libraryFavFilter) {
-    filtered = filtered.filter(item => favorites[`${typeKey}-${item.name}`]);
-  }
-  
-  // Active filter - check if item is in any context
-  if (libraryActiveFilter !== null) {
-    const isActive = (item) => {
-      return contexts.some(ctx => {
-        const ctxSkills = ctx.skills || {};
-        const ctxWorkflows = ctx.workflows || {};
-        return (ctxSkills[item.name]?.enabled) || (ctxWorkflows[item.name]?.enabled);
-      });
-    };
-    filtered = filtered.filter(item => isActive(item) === libraryActiveFilter);
+    filtered = filtered.filter((item) =>
+      favorites[skillFavoriteKey(item.name, item.folder || currentLibraryFolder)],
+    );
   }
   
   // Sort
-  filtered.sort((a, b) => {
-    switch (sort) {
-      case 'name-asc':
-        return a.name.localeCompare(b.name);
-      case 'name-desc':
-        return b.name.localeCompare(a.name);
-      case 'date-desc':
-        return new Date(b.created || b.modified || 0) - new Date(a.created || a.modified || 0);
-      case 'date-asc':
-        return new Date(a.created || a.modified || 0) - new Date(b.created || b.modified || 0);
-      default:
-        return 0;
-    }
-  });
+  if (sort === "manual" && !globalMode) {
+    const order = syncSkillOrderForFolder(currentLibraryFolder, librarySkills);
+    const rank = new Map(order.map((name, index) => [name, index]));
+    filtered.sort((a, b) => {
+      const rankA = rank.has(a.name) ? rank.get(a.name) : Number.MAX_SAFE_INTEGER;
+      const rankB = rank.has(b.name) ? rank.get(b.name) : Number.MAX_SAFE_INTEGER;
+      if (rankA !== rankB) return rankA - rankB;
+      return a.name.localeCompare(b.name);
+    });
+  } else {
+    filtered.sort((a, b) => {
+      switch (sort) {
+        case 'name-asc':
+          return a.name.localeCompare(b.name);
+        case 'name-desc':
+          return b.name.localeCompare(a.name);
+        case 'date-desc':
+          return new Date(b.created || b.modified || 0) - new Date(a.created || a.modified || 0);
+        case 'date-asc':
+          return new Date(a.created || a.modified || 0) - new Date(b.created || b.modified || 0);
+        default:
+          return 0;
+      }
+    });
+  }
   
   return filtered;
 }
 
-function toggleFavorite(type, name) {
-  const key = `${type}-${name}`;
+function toggleFavorite(name, folder = currentLibraryFolder) {
+  const key = skillFavoriteKey(name, folder);
   favorites[key] = !favorites[key];
   localStorage.setItem('library-favorites', JSON.stringify(favorites));
   filterLibrary();
@@ -972,260 +967,194 @@ function toggleFavFilter() {
   filterLibrary();
 }
 
-function toggleActiveFilter() {
-  if (libraryActiveFilter === null) {
-    libraryActiveFilter = true;
-  } else if (libraryActiveFilter === true) {
-    libraryActiveFilter = false;
-  } else {
-    libraryActiveFilter = null;
+function renderLibrary() {
+  const status = document.getElementById("library-status");
+  const searchText = (document.getElementById("library-search")?.value || "")
+    .trim();
+  const searching = !!searchText;
+  const showGlobalResults = searching || libraryFavFilter;
+
+  renderLibraryFolderTree();
+
+  if (!currentLibraryFolder && !showGlobalResults) {
+    status.textContent = "0 个目录，0 个技能";
+    return;
   }
-  const btn = document.getElementById("library-active-btn");
-  btn.classList.toggle('btn-success', libraryActiveFilter === true);
-  btn.classList.toggle('btn-warning', libraryActiveFilter === false);
-  btn.classList.toggle('btn-icon', libraryActiveFilter === null);
-  btn.title = libraryActiveFilter === true ? 'Showing active' : libraryActiveFilter === false ? 'Showing inactive' : 'Show all';
-  filterLibrary();
+
+  if (showGlobalResults) {
+    const filtered = applyFilters(libraryAllSkills, { globalMode: true });
+    const label = searching ? "搜索结果" : "收藏结果";
+    status.textContent = `${label}：${filtered.length} / ${libraryAllSkills.length} 个技能`;
+  } else {
+    const filteredCurrent = applyFilters(librarySkills, { globalMode: false });
+    const currentSort = document.getElementById("library-sort")?.value || "date-desc";
+    const manualHint = currentSort === "manual" ? "（自定义顺序）" : "";
+    status.textContent = `当前目录：${getFolderDisplayName(currentLibraryFolder)}，${filteredCurrent.length} / ${librarySkills.length} 个技能${manualHint}`;
+  }
 }
 
-function renderLibrary() {
-  const list = document.getElementById("library-list");
-  const filtered = applyFilters(librarySkills, 'skill');
+function moveSkillOrder(name, direction) {
+  if (!currentLibraryFolder || librarySkills.length < 2) return;
+  const key = getSkillOrderScopeKey(currentLibraryFolder);
+  const order = syncSkillOrderForFolder(currentLibraryFolder, librarySkills);
+  const index = order.indexOf(name);
+  const target = index + direction;
+  if (index < 0 || target < 0 || target >= order.length) return;
 
-  if (filtered.length === 0) {
-    list.innerHTML = `
-      <div class="skill-empty-state" style="padding:20px 10px;">
-        <div class="empty-icon">📚</div>
-        <p>No matching skills</p>
-        <p class="hint"><button class="btn btn-primary btn-sm" onclick="showNewSkillDialog()">Create New</button></p>
-      </div>`;
-  } else {
-    list.innerHTML = filtered
-      .map((skill) => {
-        const hasDescription =
-          skill.hasDescription !== undefined ? skill.hasDescription : true;
-        const missingDescClass = hasDescription ? "" : "missing-description";
-        const isFav = favorites[`skill-${skill.name}`];
-        const isActive = contexts.some(ctx => ctx.skills?.[skill.name]?.enabled);
+  [order[index], order[target]] = [order[target], order[index]];
+  skillOrder[key] = order;
+  localStorage.setItem("library-skill-order", JSON.stringify(skillOrder));
 
-        return `
-      <div class="item-card ${missingDescClass}"
-           draggable="${hasDescription}"
-           ondragstart="${hasDescription ? "onDragStart(event, 'library', '" + escapeAttr(skill.name) + "', 'skill')" : "return false;"}"
-           ondblclick="openSkillEditor('library', null, '${escapeAttr(skill.name)}')"
-           title="${hasDescription ? "Drag to move to a context or double-click to edit" : "description in frontmatter is missing - add one to enable drag and drop"}">
-        <div class="item-card-info">
-          <div class="item-card-name">
-            <span class="fav-star ${isFav ? 'active' : ''}" onclick="event.stopPropagation(); toggleFavorite('skill', '${escapeAttr(skill.name)}')">${isFav ? '★' : '☆'}</span>
-            <span class="status-dot ${isActive ? 'active' : ''}"></span>
-            🧩 ${escapeHtml(skill.name)}
-          </div>
-          ${skill.description ? `<div class="item-card-desc">${escapeHtml(skill.description)}</div>` : ""}
-          ${!hasDescription ? `<div class="missing-desc-warning">description in frontmatter is missing</div>` : ""}
-        </div>
-        <div class="item-card-actions">
-          <button class="btn btn-icon btn-sm" onclick="event.stopPropagation(); deleteLibrarySkill('${escapeAttr(skill.name)}')" title="Delete Skill">🗑</button>
-        </div>
-      </div>`;
-      })
-      .join("");
-  }
-
-  document.getElementById("library-status").textContent =
-    `${filtered.length} of ${librarySkills.length} skills`;
+  const sortSelect = document.getElementById("library-sort");
+  if (sortSelect && sortSelect.value !== "manual") sortSelect.value = "manual";
+  renderLibrary();
 }
 
 function filterLibrary() {
-  if (currentLibraryTab === "workflows") {
-    renderWorkflows();
-  } else {
-    renderLibrary();
-  }
-}
-
-function switchLibraryTab(tab) {
-  currentLibraryTab = tab;
-  document.querySelectorAll(".library-tab").forEach((t) => {
-    t.classList.toggle("active", t.dataset.tab === tab);
-  });
-
-  const newBtn = document.getElementById("library-new-btn");
-  const folderBtn = document.getElementById("library-folder-btn");
-  const githubBtn = document.getElementById("library-github-btn");
-  const skillsshBtn = document.getElementById("library-skillssh-btn");
-  const searchInput = document.getElementById("library-search");
-
-  if (tab === "workflows") {
-    newBtn.textContent = "+ New Workflow";
-    newBtn.onclick = showNewWorkflowDialog;
-    folderBtn.onclick = triggerWorkflowFolderImport;
-    githubBtn.onclick = showWorkflowGithubImportDialog;
-    skillsshBtn.style.display = "none";
-    searchInput.placeholder = "Search workflows...";
-    loadWorkflows();
-  } else {
-    newBtn.textContent = "+ New Skill";
-    newBtn.onclick = showNewSkillDialog;
-    folderBtn.onclick = triggerFolderImport;
-    githubBtn.onclick = showGithubImportDialog;
-    skillsshBtn.style.display = "inline-flex";
-    searchInput.placeholder = "Search skills...";
-    renderLibrary();
-  }
+  renderLibrary();
 }
 
 function showNewSkillDialog() {
+  if (!ensureLibraryFolderSelectedForWrite("新建技能")) return;
   showDialog(`
-    <h3>Create New Library Skill</h3>
-    <input type="text" id="new-lib-skill-name" placeholder="Skill name..." autofocus
+    <h3>新建技能库技能</h3>
+    <input type="text" id="new-lib-skill-name" placeholder="技能名称..." autofocus
            onkeydown="if(event.key==='Enter') createLibrarySkill()">
     <div class="dialog-actions">
-      <button class="btn" onclick="closeDialog()">Cancel</button>
-      <button class="btn btn-primary" onclick="createLibrarySkill()">Create</button>
+      <button class="btn" onclick="closeDialog()">取消</button>
+      <button class="btn btn-primary" onclick="createLibrarySkill()">创建</button>
     </div>
   `);
   setTimeout(() => document.getElementById("new-lib-skill-name")?.focus(), 100);
 }
 
 async function createLibrarySkill() {
+  if (creatingLibrarySkill) return;
+  if (!ensureLibraryFolderSelectedForWrite("新建技能")) return;
+
   const input = document.getElementById("new-lib-skill-name");
   const name = input?.value?.trim();
-  if (!name) return showToast("Please enter a name", "error");
+  if (!name) return showToast("请输入名称", "error");
 
+  creatingLibrarySkill = true;
   try {
-    await api("/api/skills", "POST", { name });
+    await api("/api/skills", "POST", { name, folder: currentLibraryFolder });
     closeDialog();
-    showToast(`Skill "${name}" created`, "success");
+    showToast(`技能「${name}」已创建`, "success");
+    await refreshLibraryWithNewest();
+  } catch (e) {
+    showToast(e.message, "error");
+  } finally {
+    creatingLibrarySkill = false;
+  }
+}
+
+async function deleteLibrarySkill(name, folder = currentLibraryFolder) {
+  if (
+    !confirm(
+      `确认从技能库删除「${name}」吗？此操作不可恢复。`,
+    )
+  )
+    return;
+  try {
+    const query = buildFolderQuery(folder);
+    await api(
+      `/api/skills/${encodeURIComponent(name)}${query}`,
+      "DELETE",
+    );
+    showToast(`技能「${name}」已删除`, "success");
     await refreshLibraryWithNewest();
   } catch (e) {
     showToast(e.message, "error");
   }
 }
 
-async function deleteLibrarySkill(name) {
-  if (
-    !confirm(
-      `Are you sure you want to delete "${name}" from the library? This cannot be undone.`,
-    )
-  )
-    return;
-  try {
-    await api(`/api/skills/${encodeURIComponent(name)}`, "DELETE");
-    showToast(`Skill "${name}" deleted`, "success");
-    await loadLibrary();
-  } catch (e) {
-    showToast(e.message, "error");
-  }
-}
-
-async function loadWorkflows() {
-  try {
-    libraryWorkflows = await api("/api/workflows");
-    renderWorkflows();
-  } catch (e) {
-    showToast("Failed to load workflows: " + e.message, "error");
-  }
-}
-
-function renderWorkflows() {
-  const list = document.getElementById("library-list");
-  const filtered = applyFilters(libraryWorkflows, 'workflow');
-
-  if (filtered.length === 0) {
-    list.innerHTML = `
-      <div class="skill-empty-state" style="padding:20px 10px;">
-        <div class="empty-icon">⚙️</div>
-        <p>No matching workflows</p>
-        <p class="hint"><button class="btn btn-primary btn-sm" onclick="showNewWorkflowDialog()">Create New</button></p>
-      </div>`;
-  } else {
-    list.innerHTML = filtered
-      .map((workflow) => {
-        const hasDescription =
-          workflow.hasDescription !== undefined
-            ? workflow.hasDescription
-            : true;
-        const missingDescClass = hasDescription ? "" : "missing-description";
-        const isFav = favorites[`workflow-${workflow.name}`];
-        const isActive = contexts.some(ctx => ctx.workflows?.[workflow.name]?.enabled);
-
-        return `
-      <div class="item-card ${missingDescClass}"
-           draggable="${hasDescription}"
-           ondragstart="${hasDescription ? "onDragStart(event, 'library', '" + escapeAttr(workflow.name) + "', 'workflow')" : "return false;"}"
-           ondblclick="openWorkflowEditor('${escapeAttr(workflow.name)}')"
-           title="${hasDescription ? "Drag to move to a context or double-click to edit" : "description in frontmatter is missing - add one to enable drag and drop"}">
-        <div class="item-card-info">
-          <div class="item-card-name">
-            <span class="fav-star ${isFav ? 'active' : ''}" onclick="event.stopPropagation(); toggleFavorite('workflow', '${escapeAttr(workflow.name)}')">${isFav ? '★' : '☆'}</span>
-            <span class="status-dot ${isActive ? 'active' : ''}"></span>
-            ⚙️ ${escapeHtml(workflow.name)}
-          </div>
-          ${workflow.description ? `<div class="item-card-desc">${escapeHtml(workflow.description)}</div>` : ""}
-          ${!hasDescription ? `<div class="missing-desc-warning">description in frontmatter is missing</div>` : ""}
-        </div>
-        <div class="item-card-actions">
-          <button class="btn btn-icon btn-sm" onclick="event.stopPropagation(); deleteLibraryWorkflow('${escapeAttr(workflow.name)}')" title="Delete Workflow">🗑</button>
-        </div>
-      </div>`;
-      })
-      .join("");
-  }
-
-  document.getElementById("library-status").textContent =
-    `${filtered.length} of ${libraryWorkflows.length} workflows`;
-}
-
-function showNewWorkflowDialog() {
-  showDialog(`
-    <h3>Create New Library Workflow</h3>
-    <input type="text" id="new-lib-workflow-name" placeholder="Workflow name..." autofocus
-           onkeydown="if(event.key==='Enter') createLibraryWorkflow()">
-    <div class="dialog-actions">
-      <button class="btn" onclick="closeDialog()">Cancel</button>
-      <button class="btn btn-primary" onclick="createLibraryWorkflow()">Create</button>
-    </div>
-  `);
-  setTimeout(
-    () => document.getElementById("new-lib-workflow-name")?.focus(),
-    100,
+function downloadLibrarySkill(name, folder = currentLibraryFolder) {
+  const query = buildFolderQuery(folder);
+  const url = resolveApiUrl(
+    `/api/skills/${encodeURIComponent(name)}/download${query}`,
   );
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = `${name}.zip`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  showToast(`开始下载：${name}.zip`, "info");
 }
-
-async function createLibraryWorkflow() {
-  const input = document.getElementById("new-lib-workflow-name");
-  const name = input?.value?.trim();
-  if (!name) return showToast("Please enter a name", "error");
-
-  try {
-    await api("/api/workflows", "POST", { name });
-    closeDialog();
-    showToast(`Workflow "${name}" created`, "success");
-    await refreshLibraryWithNewest();
-  } catch (e) {
-    showToast(e.message, "error");
-  }
-}
-
-async function deleteLibraryWorkflow(name) {
-  if (
-    !confirm(
-      `Are you sure you want to delete workflow "${name}"? This cannot be undone.`,
-    )
-  )
-    return;
-  try {
-    await api(`/api/workflows/${encodeURIComponent(name)}`, "DELETE");
-    showToast(`Workflow "${name}" deleted`, "success");
-    await loadWorkflows();
-  } catch (e) {
-    showToast(e.message, "error");
-  }
-}
-
-
 
 // ── Imports (UI) ──
+
+function isArchiveFile(path) {
+  return /\.zip$/i.test(path || "");
+}
+
+function resolveUploadTarget(file, type) {
+  const parts = (file.webkitRelativePath || "").split("/").filter(Boolean);
+  if (parts.length < 2) {
+    return null;
+  }
+
+  if (type === "skill" && parts[0].toLowerCase() === "skills" && parts.length >= 3) {
+    return { name: parts[1], relativePath: parts.slice(2).join("/") };
+  }
+
+  return { name: parts[0], relativePath: parts.slice(1).join("/") };
+}
+
+function sanitizeUploadNameFromFile(filename) {
+  const base = (filename || "").replace(/\.zip$/i, "");
+  const normalized = base.replace(/[^a-zA-Z0-9_\-.]/g, "_");
+  return normalized || "imported-package";
+}
+
+async function importZipArchives(files, targetFolder = currentLibraryFolder) {
+  const list = Array.from(files || []);
+  if (list.length === 0) return;
+  if (!targetFolder) {
+    showToast("请先选择目录再上传 ZIP", "warning");
+    return;
+  }
+
+  const endpoint = "/api/skills/import/zip";
+  const label = "技能";
+
+  closeDialog();
+  showToast(`正在导入 ${list.length} 个${label} ZIP...`, "info");
+
+  let successCount = 0;
+  const failures = [];
+
+  for (const file of list) {
+    if (!isArchiveFile(file.name)) {
+      failures.push(`${file.name}：不是 ZIP 文件`);
+      continue;
+    }
+
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("name", sanitizeUploadNameFromFile(file.name));
+    formData.append("folder", targetFolder);
+
+    try {
+      await api(endpoint, "POST", formData);
+      successCount += 1;
+    } catch (e) {
+      failures.push(`${file.name}：${e.message}`);
+    }
+  }
+
+  if (successCount > 0) {
+    showToast(`成功导入 ${successCount} 个${label}`, "success");
+    await refreshLibraryWithNewest();
+  }
+
+  if (failures.length > 0) {
+    const preview = failures.slice(0, 2).join("；");
+    const more = failures.length > 2 ? ` 等 ${failures.length} 个失败` : "";
+    showToast(`导入失败：${preview}${more}`, "error");
+  }
+}
 
 // Hidden file input for folders
 const folderInput = document.createElement("input");
@@ -1235,266 +1164,216 @@ folderInput.multiple = true;
 folderInput.style.display = "none";
 document.body.appendChild(folderInput);
 
+const zipInput = document.createElement("input");
+zipInput.type = "file";
+zipInput.accept = ".zip,application/zip";
+zipInput.multiple = true;
+zipInput.style.display = "none";
+document.body.appendChild(zipInput);
+
+zipInput.addEventListener("change", async (e) => {
+  const files = e.target.files;
+  if (!files || files.length === 0) return;
+  const targetFolder = uploadTargetFolder || currentLibraryFolder;
+  await importZipArchives(files, targetFolder);
+  uploadTargetFolder = "";
+  zipInput.value = "";
+});
+
 folderInput.addEventListener("change", async (e) => {
   const files = e.target.files;
   if (!files || files.length === 0) return;
+  const targetFolder = uploadTargetFolder || currentLibraryFolder;
+  if (!targetFolder) {
+    showToast("请先选择目录再上传文件夹", "warning");
+    folderInput.value = "";
+    uploadTargetFolder = "";
+    return;
+  }
 
   const skills = {};
+  const skippedArchives = [];
 
-  for (let file of files) {
-    const parts = file.webkitRelativePath.split("/");
-    const skillName = parts[0];
-    if (!skills[skillName]) skills[skillName] = [];
-    skills[skillName].push(file);
+  for (const file of files) {
+    const target = resolveUploadTarget(file, "skill");
+    if (!target || !target.relativePath) continue;
+
+    if (isArchiveFile(file.name) || isArchiveFile(target.relativePath)) {
+      skippedArchives.push(file.name);
+      continue;
+    }
+
+    if (!skills[target.name]) skills[target.name] = [];
+    skills[target.name].push({ file, relativePath: target.relativePath });
+  }
+
+  if (skippedArchives.length > 0) {
+    showToast(
+      `已跳过 ${skippedArchives.length} 个 zip 文件，请先解压后再上传`,
+      "warning",
+    );
+  }
+
+  if (Object.keys(skills).length === 0) {
+    showToast("未检测到可导入的技能文件，请选择解压后的技能目录", "error");
+    folderInput.value = "";
+    return;
   }
 
   closeDialog();
-  showToast(`Uploading ${Object.keys(skills).length} skills...`, "info");
+  showToast(`正在上传 ${Object.keys(skills).length} 个技能...`, "info");
 
   for (const [skillName, skillFiles] of Object.entries(skills)) {
     const formData = new FormData();
     formData.append("skillName", skillName);
+    formData.append("folder", targetFolder);
 
     const paths = [];
-    skillFiles.forEach((file) => {
-      const parts = file.webkitRelativePath.split("/");
-      parts.shift();
-      paths.push(parts.join("/"));
+    skillFiles.forEach((entry) => {
+      paths.push(entry.relativePath);
     });
     formData.append("paths", JSON.stringify(paths));
 
-    skillFiles.forEach((file) => {
-      formData.append("files", file);
+    skillFiles.forEach((entry) => {
+      formData.append("files", entry.file);
     });
 
     try {
       await api("/api/skills/import/files", "POST", formData);
     } catch (err) {
       console.error(err);
-      showToast(`Failed to import ${skillName}`, "error");
+      showToast(`导入 ${skillName} 失败`, "error");
     }
   }
 
-  showToast("Import complete", "success");
+  showToast("导入完成", "success");
   folderInput.value = "";
+  uploadTargetFolder = "";
   await refreshLibraryWithNewest();
 });
 
-function triggerFolderImport() {
+function triggerFolderImport(folder = currentLibraryFolder) {
+  const targetFolder = String(folder || "").trim();
+  if (!targetFolder) {
+    showToast("请先进入一个目录再上传文件夹", "warning");
+    return;
+  }
+  uploadTargetFolder = targetFolder;
   folderInput.click();
 }
 
+function triggerZipImport(folder = currentLibraryFolder) {
+  const targetFolder = String(folder || "").trim();
+  if (!targetFolder) {
+    showToast("请先进入一个目录再上传 ZIP", "warning");
+    return;
+  }
+  uploadTargetFolder = targetFolder;
+  zipInput.click();
+}
+
 function showGithubImportDialog() {
+  if (!ensureLibraryFolderSelectedForWrite("导入 GitHub 技能")) return;
   showDialog(`
-    <h3>Import from GitHub</h3>
+    <h3>从 GitHub 导入技能</h3>
     <input type="text" id="github-url" placeholder="https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/tree/main/.claude/skills/ui-ux-pro-max" autofocus
            onkeydown="if(event.key==='Enter') importFromGithub()">
-    <input type="text" id="github-name" placeholder="Optional: Custom Name">
+    <input type="text" id="github-name" placeholder="可选：自定义名称">
     <div class="dialog-actions">
-      <button class="btn" onclick="closeDialog()">Cancel</button>
-      <button class="btn btn-primary" onclick="importFromGithub()">Clone</button>
+      <button class="btn" onclick="closeDialog()">取消</button>
+      <button class="btn btn-primary" onclick="importFromGithub()">导入</button>
     </div>
   `);
   setTimeout(() => document.getElementById("github-url")?.focus(), 100);
 }
 
 async function importFromGithub() {
+  if (!ensureLibraryFolderSelectedForWrite("导入 GitHub 技能")) return;
   const url = document.getElementById("github-url")?.value?.trim();
   const name = document.getElementById("github-name")?.value?.trim();
 
-  if (!url) return showToast("URL is required", "error");
+  if (!url) return showToast("请输入 GitHub URL", "error");
 
   closeDialog();
-  showToast("Cloning repository...", "info");
+  showToast("正在克隆仓库...", "info");
 
   try {
-    await api("/api/skills/import/github", "POST", { url, name });
-    showToast("Repository imported successfully", "success");
+    await api("/api/skills/import/github", "POST", {
+      url,
+      name,
+      folder: currentLibraryFolder,
+    });
+    showToast("仓库导入成功", "success");
     await refreshLibraryWithNewest();
   } catch (e) {
-    showToast("Import failed: " + e.message, "error");
+    showToast("导入失败：" + e.message, "error");
   }
 }
 
 function showSkillsShImportDialog() {
+  if (!ensureLibraryFolderSelectedForWrite("导入 Skills.sh 技能")) return;
   showDialog(`
-    <h3>Import from Skills.sh</h3>
+    <h3>从 Skills.sh 导入</h3>
     <p style="font-size: 12px; color: var(--overlay0); margin-bottom: 12px;">
-      Paste the Skills.sh URL or enter owner/repo
+      粘贴 Skills.sh URL，或输入 owner/repo
     </p>
     <input type="text" id="skillssh-name" placeholder="https://skills.sh/owner/repo/skill-name" autofocus autocomplete="off"
            onkeydown="if(event.key==='Enter') importFromSkillsSh()">
     <div class="dialog-actions">
-      <button class="btn" onclick="closeDialog()">Cancel</button>
-      <button class="btn btn-primary" onclick="importFromSkillsSh()">Import</button>
+      <button class="btn" onclick="closeDialog()">取消</button>
+      <button class="btn btn-primary" onclick="importFromSkillsSh()">导入</button>
     </div>
   `);
   setTimeout(() => document.getElementById("skillssh-name")?.focus(), 100);
 }
 
 async function importFromSkillsSh() {
+  if (!ensureLibraryFolderSelectedForWrite("导入 Skills.sh 技能")) return;
   const input = document.getElementById("skillssh-name")?.value?.trim();
 
-  if (!input) return showToast("Skill URL or path is required", "error");
+  if (!input) return showToast("请输入 Skill URL 或路径", "error");
 
   closeDialog();
-  showToast("Downloading skill from Skills.sh...", "info");
+  showToast("正在从 Skills.sh 下载技能...", "info");
 
   try {
-    const result = await api("/api/skills/import/skillssh", "POST", { skillPath: input });
+    const result = await api("/api/skills/import/skillssh", "POST", {
+      skillPath: input,
+      folder: currentLibraryFolder,
+    });
     if (result.skills && result.skills.length > 1) {
       showToast(result.message, "success");
     } else {
-      showToast(`Skill "${result.name}" imported successfully`, "success");
+      showToast(`技能「${result.name}」导入成功`, "success");
     }
     await refreshLibraryWithNewest();
   } catch (e) {
-    showToast("Import failed: " + e.message, "error");
-  }
-}
-
-// Workflow-specific imports
-const workflowFolderInput = document.createElement("input");
-workflowFolderInput.type = "file";
-workflowFolderInput.webkitdirectory = true;
-workflowFolderInput.multiple = true;
-workflowFolderInput.style.display = "none";
-document.body.appendChild(workflowFolderInput);
-
-workflowFolderInput.addEventListener("change", async (e) => {
-  const files = e.target.files;
-  if (!files || files.length === 0) return;
-
-  const workflows = {};
-
-  for (let file of files) {
-    const parts = file.webkitRelativePath.split("/");
-    const workflowName = parts[0];
-    if (!workflows[workflowName]) workflows[workflowName] = [];
-    workflows[workflowName].push(file);
-  }
-
-  closeDialog();
-  showToast(`Uploading ${Object.keys(workflows).length} workflows...`, "info");
-
-  for (const [workflowName, workflowFiles] of Object.entries(workflows)) {
-    const formData = new FormData();
-    formData.append("workflowName", workflowName);
-
-    const paths = [];
-    workflowFiles.forEach((file) => {
-      const parts = file.webkitRelativePath.split("/");
-      parts.shift();
-      paths.push(parts.join("/"));
-    });
-    formData.append("paths", JSON.stringify(paths));
-
-    workflowFiles.forEach((file) => {
-      formData.append("files", file);
-    });
-
-    try {
-      await api("/api/workflows/import/files", "POST", formData);
-    } catch (err) {
-      console.error(err);
-      showToast(`Failed to import ${workflowName}`, "error");
-    }
-  }
-
-  showToast("Import complete", "success");
-  workflowFolderInput.value = "";
-  await refreshLibraryWithNewest();
-});
-
-function triggerWorkflowFolderImport() {
-  workflowFolderInput.click();
-}
-
-function showWorkflowGithubImportDialog() {
-  showDialog(`
-    <h3>Import Workflow from GitHub</h3>
-    <input type="text" id="github-url" placeholder="https://github.com/owner/repo/tree/branch/path" autofocus
-           onkeydown="if(event.key==='Enter') importWorkflowFromGithub()">
-    <input type="text" id="github-name" placeholder="Optional: Custom Name">
-    <div class="dialog-actions">
-      <button class="btn" onclick="closeDialog()">Cancel</button>
-      <button class="btn btn-primary" onclick="importWorkflowFromGithub()">Clone</button>
-    </div>
-  `);
-  setTimeout(() => document.getElementById("github-url")?.focus(), 100);
-}
-
-async function importWorkflowFromGithub() {
-  const url = document.getElementById("github-url")?.value?.trim();
-  const name = document.getElementById("github-name")?.value?.trim();
-
-  if (!url) return showToast("URL is required", "error");
-
-  closeDialog();
-  showToast("Cloning repository...", "info");
-
-  try {
-    await api("/api/workflows/import/github", "POST", { url, name });
-    showToast("Repository imported successfully", "success");
-    await refreshLibraryWithNewest();
-  } catch (e) {
-    showToast("Import failed: " + e.message, "error");
+    showToast("导入失败：" + e.message, "error");
   }
 }
 
 // ══════════════════════════════ SKILL EDITOR MODAL ══════════════════════════════
 
-async function openSkillEditor(source, contextName, skillName) {
-  editorSource = source;
-  editorContext = contextName;
+async function openSkillEditor(skillName, skillFolderOverride = null) {
   editorCurrentFile = null;
   editorDirty = false;
   editorExpandedFolders.clear();
   editorExpandedFolders.add("");
+  const effectiveFolder =
+    skillFolderOverride !== null && skillFolderOverride !== undefined
+      ? skillFolderOverride
+      : currentLibraryFolder;
 
   document.getElementById("editor-skill-title").innerHTML =
-    source === "context"
-      ? `<span>${escapeHtml(contextName)}</span> / ${escapeHtml(skillName)}`
-      : escapeHtml(skillName);
+    escapeHtml(skillName);
 
   document.getElementById("skill-editor-modal").dataset.skillName = skillName;
   document.getElementById("skill-editor-modal").dataset.sourceType = "skill";
+  document.getElementById("skill-editor-modal").dataset.skillFolder =
+    effectiveFolder;
 
   try {
-    let url;
-    if (source === "context") {
-      url = `/api/contexts/${encodeURIComponent(contextName)}/skills/${encodeURIComponent(skillName)}/files`;
-    } else {
-      url = `/api/skills/${encodeURIComponent(skillName)}/files`;
-    }
-    editorFiles = await api(url);
-    renderEditorFiles();
-  } catch (e) {
-    editorFiles = [];
-    renderEditorFiles();
-  }
-
-  resetEditorContent();
-  document.getElementById("skill-editor-modal").classList.add("active");
-}
-
-async function openWorkflowEditor(workflowName) {
-  editorSource = "library";
-  editorContext = null;
-  editorCurrentFile = null;
-  editorDirty = false;
-  editorExpandedFolders.clear();
-  editorExpandedFolders.add("");
-
-  document.getElementById("editor-skill-title").innerHTML =
-    `⚙️ ${escapeHtml(workflowName)}`;
-
-  document.getElementById("skill-editor-modal").dataset.skillName =
-    workflowName;
-  document.getElementById("skill-editor-modal").dataset.sourceType = "workflow";
-
-  try {
-    const url = `/api/workflows/${encodeURIComponent(workflowName)}/files`;
+    const url = `/api/skills/${encodeURIComponent(skillName)}/files${buildFolderQuery(effectiveFolder)}`;
     editorFiles = await api(url);
     renderEditorFiles();
   } catch (e) {
@@ -1508,11 +1387,9 @@ async function openWorkflowEditor(workflowName) {
 
 function closeSkillEditor() {
   if (editorDirty) {
-    if (!confirm("You have unsaved changes. Close anyway?")) return;
+    if (!confirm("有未保存内容，仍然关闭吗？")) return;
   }
   document.getElementById("skill-editor-modal").classList.remove("active");
-  editorSource = null;
-  editorContext = null;
   editorCurrentFile = null;
   editorDirty = false;
 }
@@ -1584,7 +1461,7 @@ function renderTree(node, container) {
             <span class="file-icon">${item.type === "directory" ? "📁" : getFileIcon(item.name)}</span>
             <span class="file-name" title="${escapeAttr(item.path)}">${escapeHtml(item.name)}</span>
             <span class="file-actions-menu">
-                <span class="btn-icon btn-sm" onclick="event.stopPropagation(); editorDeleteFileByPath('${escapeAttr(item.path)}')" title="Delete">🗑</span>
+                <span class="btn-icon btn-sm" onclick="event.stopPropagation(); editorDeleteFileByPath('${escapeAttr(item.path)}')" title="删除">🗑</span>
             </span>
         `;
 
@@ -1623,7 +1500,7 @@ function renderEditorFiles() {
 
   if (editorFiles.length === 0) {
     container.innerHTML =
-      '<div style="padding:12px; color:var(--overlay0); font-size:12px;">No files.</div>';
+      '<div style="padding:12px; color:var(--overlay0); font-size:12px;">暂无文件。</div>';
     return;
   }
 
@@ -1640,21 +1517,14 @@ function resetEditorContent() {
 
 async function editorSelectFile(filePath) {
   if (editorDirty) {
-    if (!confirm("You have unsaved changes. Switch file?")) return;
+    if (!confirm("有未保存内容，仍然切换文件吗？")) return;
   }
 
   const skillName =
     document.getElementById("skill-editor-modal").dataset.skillName;
-  const sourceType =
-    document.getElementById("skill-editor-modal").dataset.sourceType;
-  let url;
-  if (editorSource === "context") {
-    url = `/api/contexts/${encodeURIComponent(editorContext)}/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}`;
-  } else if (sourceType === "workflow") {
-    url = `/api/workflows/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}`;
-  } else {
-    url = `/api/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}`;
-  }
+  const skillFolder =
+    document.getElementById("skill-editor-modal").dataset.skillFolder || "";
+  const url = `/api/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}${buildFolderQuery(skillFolder)}`;
 
   try {
     const data = await api(url);
@@ -1671,7 +1541,7 @@ async function editorSelectFile(filePath) {
 
     renderEditorFiles();
   } catch (e) {
-    showToast("Failed to load file: " + e.message, "error");
+    showToast("加载文件失败：" + e.message, "error");
   }
 }
 
@@ -1684,36 +1554,29 @@ async function editorSaveFile() {
 
   const skillName =
     document.getElementById("skill-editor-modal").dataset.skillName;
-  const sourceType =
-    document.getElementById("skill-editor-modal").dataset.sourceType;
+  const skillFolder =
+    document.getElementById("skill-editor-modal").dataset.skillFolder || "";
   const content = document.getElementById("editor-textarea").value;
 
-  let url;
-  if (editorSource === "context") {
-    url = `/api/contexts/${encodeURIComponent(editorContext)}/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(editorCurrentFile)}`;
-  } else if (sourceType === "workflow") {
-    url = `/api/workflows/${encodeURIComponent(skillName)}/file/${encodeURIComponent(editorCurrentFile)}`;
-  } else {
-    url = `/api/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(editorCurrentFile)}`;
-  }
+  const url = `/api/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(editorCurrentFile)}${buildFolderQuery(skillFolder)}`;
 
   try {
     await api(url, "PUT", { content });
     editorDirty = false;
-    showToast("File saved ✓", "success");
+    showToast("文件已保存 ✓", "success");
   } catch (e) {
-    showToast("Failed to save: " + e.message, "error");
+    showToast("保存失败：" + e.message, "error");
   }
 }
 
 function editorNewFile() {
   showDialog(`
-    <h3>Create New File</h3>
+    <h3>新建文件</h3>
     <input type="text" id="new-file-path" placeholder="filename.md" autofocus
            onkeydown="if(event.key==='Enter') editorCreateFile()">
     <div class="dialog-actions">
-      <button class="btn" onclick="closeDialog()">Cancel</button>
-      <button class="btn btn-primary" onclick="editorCreateFile()">Create</button>
+      <button class="btn" onclick="closeDialog()">取消</button>
+      <button class="btn btn-primary" onclick="editorCreateFile()">创建</button>
     </div>
   `);
   setTimeout(() => document.getElementById("new-file-path")?.focus(), 100);
@@ -1722,25 +1585,18 @@ function editorNewFile() {
 async function editorCreateFile() {
   const input = document.getElementById("new-file-path");
   const filePath = input?.value?.trim();
-  if (!filePath) return showToast("Please enter a filename", "error");
+  if (!filePath) return showToast("请输入文件名", "error");
 
   const skillName =
     document.getElementById("skill-editor-modal").dataset.skillName;
-  const sourceType =
-    document.getElementById("skill-editor-modal").dataset.sourceType;
-  let url;
-  if (editorSource === "context") {
-    url = `/api/contexts/${encodeURIComponent(editorContext)}/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}`;
-  } else if (sourceType === "workflow") {
-    url = `/api/workflows/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}`;
-  } else {
-    url = `/api/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}`;
-  }
+  const skillFolder =
+    document.getElementById("skill-editor-modal").dataset.skillFolder || "";
+  const url = `/api/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}${buildFolderQuery(skillFolder)}`;
 
   try {
     await api(url, "PUT", { content: "" });
     closeDialog();
-    showToast(`File "${filePath}" created`, "success");
+    showToast(`文件「${filePath}」已创建`, "success");
     await reloadEditorFiles();
     editorSelectFile(filePath);
   } catch (e) {
@@ -1750,12 +1606,12 @@ async function editorCreateFile() {
 
 function editorNewFolder() {
   showDialog(`
-    <h3>Create New Folder</h3>
+    <h3>新建文件夹</h3>
     <input type="text" id="new-folder-name" placeholder="folder-name" autofocus
            onkeydown="if(event.key==='Enter') editorCreateFolder()">
     <div class="dialog-actions">
-      <button class="btn" onclick="closeDialog()">Cancel</button>
-      <button class="btn btn-primary" onclick="editorCreateFolder()">Create</button>
+      <button class="btn" onclick="closeDialog()">取消</button>
+      <button class="btn btn-primary" onclick="editorCreateFolder()">创建</button>
     </div>
   `);
   setTimeout(() => document.getElementById("new-folder-name")?.focus(), 100);
@@ -1764,26 +1620,19 @@ function editorNewFolder() {
 async function editorCreateFolder() {
   const input = document.getElementById("new-folder-name");
   const folderName = input?.value?.trim();
-  if (!folderName) return showToast("Please enter a folder name", "error");
+  if (!folderName) return showToast("请输入文件夹名称", "error");
 
   const skillName =
     document.getElementById("skill-editor-modal").dataset.skillName;
-  const sourceType =
-    document.getElementById("skill-editor-modal").dataset.sourceType;
+  const skillFolder =
+    document.getElementById("skill-editor-modal").dataset.skillFolder || "";
   const filePath = `${folderName}/.gitkeep`;
-  let url;
-  if (editorSource === "context") {
-    url = `/api/contexts/${encodeURIComponent(editorContext)}/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}`;
-  } else if (sourceType === "workflow") {
-    url = `/api/workflows/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}`;
-  } else {
-    url = `/api/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}`;
-  }
+  const url = `/api/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}${buildFolderQuery(skillFolder)}`;
 
   try {
     await api(url, "PUT", { content: "" });
     closeDialog();
-    showToast(`Folder "${folderName}" created`, "success");
+    showToast(`文件夹「${folderName}」已创建`, "success");
     editorExpandedFolders.add(folderName);
     await reloadEditorFiles();
   } catch (e) {
@@ -1792,43 +1641,29 @@ async function editorCreateFolder() {
 }
 
 async function editorDeleteFileByPath(filePath) {
-  if (!confirm(`Delete "${filePath}"?`)) return;
+  if (!confirm(`确认删除「${filePath}」吗？`)) return;
   const skillName =
     document.getElementById("skill-editor-modal").dataset.skillName;
-  const sourceType =
-    document.getElementById("skill-editor-modal").dataset.sourceType;
-  let url;
-  if (editorSource === "context") {
-    url = `/api/contexts/${encodeURIComponent(editorContext)}/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}`;
-  } else if (sourceType === "workflow") {
-    url = `/api/workflows/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}`;
-  } else {
-    url = `/api/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}`;
-  }
+  const skillFolder =
+    document.getElementById("skill-editor-modal").dataset.skillFolder || "";
+  const url = `/api/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(filePath)}${buildFolderQuery(skillFolder)}`;
 
   try {
     await api(url, "DELETE");
-    showToast(`Deleted "${filePath}"`, "success");
+    showToast(`已删除「${filePath}」`, "success");
     if (editorCurrentFile === filePath) resetEditorContent();
     await reloadEditorFiles();
   } catch (e) {
-    showToast("Failed to delete: " + e.message, "error");
+    showToast("删除失败：" + e.message, "error");
   }
 }
 
 async function reloadEditorFiles() {
   const skillName =
     document.getElementById("skill-editor-modal").dataset.skillName;
-  const sourceType =
-    document.getElementById("skill-editor-modal").dataset.sourceType;
-  let url;
-  if (editorSource === "context") {
-    url = `/api/contexts/${encodeURIComponent(editorContext)}/skills/${encodeURIComponent(skillName)}/files`;
-  } else if (sourceType === "workflow") {
-    url = `/api/workflows/${encodeURIComponent(skillName)}/files`;
-  } else {
-    url = `/api/skills/${encodeURIComponent(skillName)}/files`;
-  }
+  const skillFolder =
+    document.getElementById("skill-editor-modal").dataset.skillFolder || "";
+  const url = `/api/skills/${encodeURIComponent(skillName)}/files${buildFolderQuery(skillFolder)}`;
   try {
     editorFiles = await api(url);
   } catch (e) {
@@ -1840,172 +1675,6 @@ async function reloadEditorFiles() {
 async function editorDeleteFile() {
   if (!editorCurrentFile) return;
   await editorDeleteFileByPath(editorCurrentFile);
-}
-
-// ══════════════════════════════ DRAG AND DROP SUPPORT ══════════════════════════════
-
-function onDragStart(event, source, itemName, itemType = "skill") {
-  if (source === "library") {
-    let item;
-    if (itemType === "workflow") {
-      item = libraryWorkflows.find((w) => w.name === itemName);
-    } else {
-      item = librarySkills.find((s) => s.name === itemName);
-    }
-    if (item && item.hasDescription === false) {
-      event.preventDefault();
-      return false;
-    }
-  }
-
-  event.dataTransfer.setData(
-    "text/plain",
-    JSON.stringify({ source, itemName, itemType }),
-  );
-  event.dataTransfer.effectAllowed = "copy";
-}
-
-function onDragOver(event) {
-  event.preventDefault();
-  event.dataTransfer.dropEffect = "copy";
-
-  const element = event.target.closest(".item-card");
-  if (element) {
-    element.style.border = "2px dashed #4CAF50";
-  }
-}
-
-function onDrop(event, targetContextName) {
-  event.preventDefault();
-
-  const element = event.target.closest(".item-card");
-  if (element) {
-    element.style.border = "";
-  }
-
-  try {
-    const data = JSON.parse(event.dataTransfer.getData("text/plain"));
-    if (data.source === "library") {
-      if (data.itemType === "workflow") {
-        moveWorkflowToContext(data.itemName, targetContextName);
-      } else {
-        // Default to skill for backward compatibility
-        moveSkillToContext(data.itemName || data.skillName, targetContextName);
-      }
-    }
-  } catch (e) {
-    showToast("Error processing drag and drop: " + e.message, "error");
-  }
-}
-
-async function moveSkillToContext(skillName, contextName) {
-  try {
-    const contextSkills = await api(
-      `/api/contexts/${encodeURIComponent(contextName)}/skills`,
-    );
-    const skillExists = contextSkills.some((skill) => skill.name === skillName);
-
-    if (skillExists) {
-      showToast(
-        `Skill "${skillName}" already exists in context "${contextName}"`,
-        "warning",
-      );
-      return;
-    }
-
-    await api(
-      `/api/contexts/${encodeURIComponent(contextName)}/skills`,
-      "POST",
-      { name: skillName },
-    );
-
-    const libraryFiles = await api(
-      `/api/skills/${encodeURIComponent(skillName)}/files`,
-    );
-
-    for (const file of libraryFiles) {
-      if (file.type === "file") {
-        const fileData = await api(
-          `/api/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(file.path)}`,
-        );
-        const targetPath = file.path.toLowerCase() === "skill.md" || file.path.toLowerCase() === "skill.md"
-          ? "skill.md"
-          : file.path;
-        await api(
-          `/api/contexts/${encodeURIComponent(contextName)}/skills/${encodeURIComponent(skillName)}/file/${encodeURIComponent(targetPath)}`,
-          "PUT",
-          { content: fileData.content },
-        );
-      }
-    }
-
-    showToast(
-      `Skill "${skillName}" added to context "${contextName}"`,
-      "success",
-    );
-
-    if (selectedContext === contextName) {
-      await loadContextSkills(contextName);
-    }
-  } catch (e) {
-    showToast(`Failed to move skill: ${e.message}`, "error");
-  }
-}
-
-async function moveWorkflowToContext(workflowName, contextName) {
-  try {
-    const contextWorkflows = await api(
-      `/api/contexts/${encodeURIComponent(contextName)}/workflows`,
-    );
-    const workflowExists = contextWorkflows.some(
-      (workflow) => workflow.name === workflowName,
-    );
-
-    if (workflowExists) {
-      showToast(
-        `Workflow "${workflowName}" already exists in context "${contextName}"`,
-        "warning",
-      );
-      return;
-    }
-
-    await api(
-      `/api/contexts/${encodeURIComponent(contextName)}/workflows`,
-      "POST",
-      { name: workflowName },
-    );
-
-    const libraryFiles = await api(
-      `/api/workflows/${encodeURIComponent(workflowName)}/files`,
-    );
-
-    for (const file of libraryFiles) {
-      if (file.type === "file") {
-        const fileData = await api(
-          `/api/workflows/${encodeURIComponent(workflowName)}/file/${encodeURIComponent(file.path)}`,
-        );
-        const targetPath = file.path.toLowerCase() === "workflow.md"
-          ? "workflow.md"
-          : file.path;
-        await api(
-          `/api/contexts/${encodeURIComponent(contextName)}/workflows/${encodeURIComponent(workflowName)}/file/${encodeURIComponent(targetPath)}`,
-          "PUT",
-          { content: fileData.content },
-        );
-      }
-    }
-
-    showToast(
-      `Workflow "${workflowName}" added to context "${contextName}"`,
-      "success",
-    );
-
-    if (selectedContext === contextName) {
-      await loadContextSkills(contextName);
-    }
-  } catch (e) {
-    showToast(`Failed to move workflow: ${e.message}`, "error");
-  }
 }
 
 // ══════════════════════════════ KEYBOARD SHORTCUTS ══════════════════════════════
@@ -2073,130 +1742,13 @@ function getFileIcon(filename) {
 }
 
 async function refreshAll() {
-  await Promise.all([loadContexts(), loadLibrary()]);
-  showToast("Refreshed ✓", "success");
-}
-
-// ══════════════════════════════ PANEL RESIZING ══════════════════════════════
-
-function setupPanelResizing() {
-  const separator1 = document.getElementById("separator1");
-  const separator2 = document.getElementById("separator2");
-  const mainContent = document.querySelector(".main-content");
-  const libraryPanel = document.getElementById("library-panel");
-  const contextPanel = document.getElementById("context-panel");
-  const skillsPanel = document.getElementById("skills-panel");
-
-  let isDragging = false;
-  let currentSeparator = null;
-  let initialMousePosition;
-  let initialLibraryWidth;
-  let initialContextWidth;
-  let initialSkillsWidth;
-  let initialSeparatorPosition;
-
-  // Save current widths to localStorage
-  function savePanelWidths() {
-    const widths = {
-      library: libraryPanel.offsetWidth,
-      context: contextPanel.offsetWidth
-    };
-    localStorage.setItem('panel-widths', JSON.stringify(widths));
-  }
-
-  function updateGridColumns() {
-    const libWidth = libraryPanel.offsetWidth;
-    const ctxWidth = contextPanel.offsetWidth;
-    const skillsWidth = skillsPanel.offsetWidth;
-    mainContent.style.gridTemplateColumns = `${libWidth}px 4px ${ctxWidth}px 4px ${skillsWidth}px`;
-  }
-
-  function resizePanel(e) {
-    if (!isDragging) return;
-
-    const mouseDelta = e.clientX - initialSeparatorPosition;
-
-    if (currentSeparator === separator1) {
-      let newLibWidth = initialLibraryWidth + mouseDelta;
-
-      if (newLibWidth > 150) {
-        const currentSkillsWidth = skillsPanel.offsetWidth;
-        const containerWidth = mainContent.offsetWidth;
-        let newCtxWidth =
-          containerWidth - newLibWidth - 4 - 4 - currentSkillsWidth;
-
-        const minCtxWidth = 250;
-        if (newCtxWidth < minCtxWidth) {
-          newCtxWidth = minCtxWidth;
-          newLibWidth =
-            containerWidth - minCtxWidth - 4 - 4 - currentSkillsWidth;
-        }
-
-        mainContent.style.gridTemplateColumns = `${newLibWidth}px 4px ${newCtxWidth}px 4px ${currentSkillsWidth}px`;
-      }
-    } else if (currentSeparator === separator2) {
-      let newCtxWidth = initialContextWidth + mouseDelta;
-      let newSkillsWidth = initialSkillsWidth - mouseDelta;
-
-      const minCtxWidth = 250;
-      if (newCtxWidth < minCtxWidth) {
-        newCtxWidth = minCtxWidth;
-        newSkillsWidth =
-          initialSkillsWidth - (minCtxWidth - initialContextWidth);
-      }
-
-      if (newCtxWidth > 150 && newSkillsWidth > 150) {
-        const currentLibWidth = libraryPanel.offsetWidth;
-        mainContent.style.gridTemplateColumns = `${currentLibWidth}px 4px ${newCtxWidth}px 4px ${newSkillsWidth}px`;
-      }
-    }
-
-    e.preventDefault();
-  }
-
-  function stopResize() {
-    isDragging = false;
-    currentSeparator = null;
-    document.removeEventListener("mousemove", resizePanel);
-    document.removeEventListener("mouseup", stopResize);
-    
-    // Save widths after resizing
-    savePanelWidths();
-  }
-
-  separator1.addEventListener("mousedown", (e) => {
-    isDragging = true;
-    currentSeparator = separator1;
-    initialMousePosition = e.clientX;
-    initialLibraryWidth = libraryPanel.offsetWidth;
-    initialContextWidth = contextPanel.offsetWidth;
-    initialSkillsWidth = skillsPanel.offsetWidth;
-    const rect = separator1.getBoundingClientRect();
-    initialSeparatorPosition = rect.left + rect.width / 2;
-
-    document.addEventListener("mousemove", resizePanel);
-    document.addEventListener("mouseup", stopResize);
-  });
-
-  separator2.addEventListener("mousedown", (e) => {
-    isDragging = true;
-    currentSeparator = separator2;
-    initialMousePosition = e.clientX;
-    initialContextWidth = contextPanel.offsetWidth;
-    initialSkillsWidth = skillsPanel.offsetWidth;
-    const rect = separator2.getBoundingClientRect();
-    initialSeparatorPosition = rect.left + rect.width / 2;
-
-    document.addEventListener("mousemove", resizePanel);
-    document.addEventListener("mouseup", stopResize);
-  });
+  await loadLibraryFolders();
+  await loadLibrary();
+  showToast("刷新完成 ✓", "success");
 }
 
 // Boot
 (async () => {
-  await loadSkillHubs();
-  await loadContexts();
+  await loadLibraryFolders();
   await loadLibrary();
-  await loadSettingsProfilesList();
-  setupPanelResizing();
 })();

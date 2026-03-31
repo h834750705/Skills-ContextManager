@@ -1,5 +1,5 @@
 /* ═══════════════════════════════════════════════════════
-   Context Manager Web — Catppuccin Mocha Dark Theme
+   Skill Manager Web — Catppuccin Mocha Dark Theme
    ═══════════════════════════════════════════════════════ */
 
 @import url("https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap");
@@ -31,7 +31,6 @@
     
     /* Panel widths */
     --panel-library: 320px;
-    --panel-context: 280px;
     --pink: #f5c2e7;
     --flamingo: #f2cdcd;
     --rosewater: #f5e0dc;
@@ -124,6 +123,20 @@ body {
     color: var(--lavender);
 }
 
+.top-current-folder-badge {
+    background: linear-gradient(90deg, rgba(137, 180, 250, 0.22), rgba(166, 227, 161, 0.22));
+    border: 1px solid rgba(137, 180, 250, 0.45);
+    color: #dff3ff;
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    max-width: 48%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
 .top-bar-actions {
     margin-left: auto;
     display: flex;
@@ -131,22 +144,12 @@ body {
     align-items: center;
 }
 
-.skillhub-selector {
-    display: flex;
-    gap: 6px;
-    align-items: center;
-}
-
-.skillhub-selector select {
-    width: 160px;
-    font-size: 11px;
-    padding: 4px 8px;
-}
-
-/* ── Main Content: 3 panels with separators ── */
+/* ── Main Content ── */
 .main-content {
     display: grid;
-    grid-template-columns: var(--panel-library) 4px var(--panel-context) 4px minmax(200px, 1fr);
+    grid-template-columns: minmax(0, 1fr);
+    flex: 1;
+    min-height: 0;
     gap: 0;
     overflow: hidden;
     background: var(--crust);
@@ -895,51 +898,24 @@ body {
 /* ═══════════════ LIBRARY PANEL (Left) ═══════════════ */
 
 .library-panel .panel-header {
-    padding-bottom: 0;
+    padding: 8px 12px 0;
     border-bottom: none;
-}
-
-.library-tabs {
-    display: flex;
-    border-bottom: 1px solid var(--surface0);
-    margin: 0 -14px;
-    padding: 0 14px;
-}
-
-.library-tab {
-    padding: 8px 16px;
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--overlay0);
-    cursor: pointer;
-    border-bottom: 2px solid transparent;
-    transition: all 0.15s;
-    user-select: none;
-}
-
-.library-tab:hover {
-    color: var(--text);
-}
-
-.library-tab.active {
-    color: var(--lavender);
-    border-bottom-color: var(--lavender);
 }
 
 .library-actions {
     display: flex;
     gap: 6px;
-    padding: 8px 0;
+    padding: 6px 0;
 }
 
 .library-filters {
     display: flex;
     gap: 4px;
     align-items: center;
-    padding: 6px 0;
+    padding: 4px 0;
     border-bottom: 1px solid var(--surface0);
-    margin: 0 -14px;
-    padding: 6px 14px;
+    margin: 0 -12px;
+    padding: 4px 12px;
 }
 
 .filter-select {
@@ -961,6 +937,26 @@ body {
     padding: 3px 6px !important;
     min-width: 24px;
     font-size: 12px;
+}
+
+.library-filters #library-fav-btn {
+    min-width: 26px;
+    height: 24px;
+    padding: 0 6px !important;
+    border: 1px solid var(--surface1);
+    background: var(--surface0);
+    color: var(--overlay1);
+}
+
+.library-filters #library-fav-btn:hover {
+    border-color: var(--overlay0);
+    color: var(--text);
+}
+
+.library-filters #library-fav-btn.btn-primary {
+    background: rgba(249, 226, 175, 0.2);
+    border-color: rgba(249, 226, 175, 0.5);
+    color: var(--yellow);
 }
 
 .btn-icon.btn-success {
@@ -1000,6 +996,237 @@ body {
 
 .status-dot.active {
     background: var(--green);
+}
+
+.library-panel-body {
+    display: flex;
+    flex-direction: column;
+    padding: 6px;
+    overflow: hidden;
+}
+
+.library-folder-tree {
+    border: 1px solid var(--surface0);
+    border-radius: var(--radius-sm);
+    background: rgba(0, 0, 0, 0.12);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 1;
+}
+
+.library-tree-header {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 8px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--surface0);
+    font-size: 11px;
+    color: var(--overlay0);
+}
+
+.library-tree-header-actions {
+    margin-left: 0;
+    display: inline-flex;
+    align-items: center;
+}
+
+.tree-root-add {
+    font-size: 10px;
+    line-height: 1.1;
+    padding: 2px 6px;
+}
+
+.library-tree-body {
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 4px;
+    flex: 1;
+}
+
+.library-tree-empty {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    align-items: center;
+    justify-content: center;
+    color: var(--overlay0);
+    font-size: 12px;
+}
+
+.library-tree-node {
+    margin: 2px 0;
+}
+
+.library-tree-children {
+    margin-left: 2px;
+}
+
+.library-tree-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    border-radius: 6px;
+    padding: 4px 6px;
+    padding-left: calc(6px + var(--depth, 0) * 14px);
+    cursor: pointer;
+}
+
+.library-tree-row:hover {
+    background: var(--surface0);
+}
+
+.library-tree-node.active > .library-tree-row {
+    background: var(--accent-dim);
+    color: var(--text);
+}
+
+.tree-toggle {
+    width: 20px;
+    min-width: 20px;
+    height: 20px;
+    padding: 0 !important;
+}
+
+.tree-toggle-placeholder {
+    display: inline-block;
+    width: 20px;
+    min-width: 20px;
+}
+
+.tree-folder-name {
+    font-size: 12px;
+    flex: 0 1 auto;
+    max-width: calc(100% - 260px);
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.tree-folder-actions {
+    margin-left: 4px;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    opacity: 0;
+}
+
+.tree-add {
+    opacity: 0.8;
+    margin-left: 2px;
+}
+
+.tree-rename,
+.tree-delete {
+    opacity: 0.85;
+}
+
+.tree-delete {
+    color: var(--red);
+}
+
+.tree-upload {
+    padding: 2px 6px;
+    font-size: 10px;
+    line-height: 1.1;
+}
+
+.tree-create-skill {
+    padding: 2px 6px;
+    font-size: 10px;
+    line-height: 1.1;
+}
+
+.library-tree-row:hover .tree-add,
+.library-tree-node.active > .library-tree-row .tree-add,
+.library-tree-row:hover .tree-folder-actions,
+.library-tree-node.active > .library-tree-row .tree-folder-actions {
+    opacity: 1;
+}
+
+.library-tree-skills {
+    margin: 2px 0 4px;
+    border-left: 1px dashed rgba(127, 132, 156, 0.25);
+    margin-left: calc(10px + var(--depth, 0) * 14px);
+}
+
+.library-tree-skill {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 3px 0 3px 12px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    transition: all 0.12s ease;
+}
+
+.library-tree-skill:hover {
+    background: var(--surface0);
+    border-color: var(--surface1);
+}
+
+.library-tree-skill-main {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+}
+
+.library-tree-skill-content {
+    min-width: 0;
+    flex: 1;
+}
+
+.library-tree-skill-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.library-tree-skill-name {
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.library-tree-skill-desc {
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--overlay0);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.library-tree-skill-desc.missing {
+    opacity: 0.75;
+    font-style: italic;
+}
+
+.library-tree-skill-folder {
+    margin-left: auto;
+    font-size: 10px;
+    color: var(--overlay0);
+    white-space: nowrap;
+}
+
+.library-tree-skill-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    opacity: 1;
+}
+
+.library-tree-skill-actions-inline {
+    flex-shrink: 0;
+    margin-right: 4px;
 }
 
 /* ═══════════════ MISSING DESCRIPTION INDICATORS ═══════════════ */

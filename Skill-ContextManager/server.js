@@ -2,7 +2,7 @@ const express = require("express");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
-const { exec } = require("child_process");
+const { spawn } = require("child_process");
 const multer = require("multer");
 
 const app = express();
@@ -14,151 +14,341 @@ console.log("DEBUG: Server v3.0 started with debug logging");
 app.use(express.json({ limit: "100mb" }));
 // Increase limit for JSON (if needed) and URL encoded bodies
 app.use(express.urlencoded({ extended: true, limit: "100mb" }));
+app.use((req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader(
+    "Access-Control-Allow-Methods",
+    "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+  );
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  if (req.method === "OPTIONS") {
+    return res.sendStatus(204);
+  }
+  return next();
+});
 app.use(express.static(path.join(__dirname, "public")));
 
 // Multer setup for file uploads (temporarily store in /tmp or memory)
 const upload = multer({ dest: os.tmpdir() });
 
-// Base storage paths
-const BASE_STORAGE_PATH = path.join(os.homedir(), "contextmanager");
-const HUBS_BASE_PATH = path.join(BASE_STORAGE_PATH, "hubs");
-const MASTER_CONFIG_PATH = path.join(BASE_STORAGE_PATH, "master-config.json");
-
-// Current hub paths (will be set based on active hub)
-let STORAGE_PATH = path.join(HUBS_BASE_PATH, "MySkillHub");
-let CONFIG_PATH = path.join(STORAGE_PATH, "config.json");
-let CONTEXTS_PATH = path.join(STORAGE_PATH, "contexts");
-let SKILLS_PATH = path.join(STORAGE_PATH, "skills");
-let WORKFLOWS_PATH = path.join(STORAGE_PATH, "workflows");
-let SETTINGS_PROFILES_PATH = path.join(STORAGE_PATH, "settings-profiles");
-
-// Load master config (stores active hub)
-function loadMasterConfig() {
-  if (!fs.existsSync(BASE_STORAGE_PATH)) {
-    fs.mkdirSync(BASE_STORAGE_PATH, { recursive: true });
-  }
-
-  if (fs.existsSync(MASTER_CONFIG_PATH)) {
-    try {
-      return JSON.parse(fs.readFileSync(MASTER_CONFIG_PATH, "utf-8"));
-    } catch (e) {
-      console.error("Error reading master config:", e.message);
-    }
-  }
-
-  // Default master config
-  const defaultMasterConfig = {
-    active_hub: "MySkillHub",
-    hubs: ["MySkillHub"],
-  };
-  saveMasterConfig(defaultMasterConfig);
-  return defaultMasterConfig;
-}
-
-// Save master config
-function saveMasterConfig(config) {
-  if (!fs.existsSync(BASE_STORAGE_PATH)) {
-    fs.mkdirSync(BASE_STORAGE_PATH, { recursive: true });
-  }
-  fs.writeFileSync(
-    MASTER_CONFIG_PATH,
-    JSON.stringify(config, null, 2),
-    "utf-8",
-  );
-}
-
-// Update paths based on active hub
-function updateHubPaths(hubName) {
-  STORAGE_PATH = path.join(HUBS_BASE_PATH, hubName);
-  CONFIG_PATH = path.join(STORAGE_PATH, "config.json");
-  CONTEXTS_PATH = path.join(STORAGE_PATH, "contexts");
-  SKILLS_PATH = path.join(STORAGE_PATH, "skills");
-  WORKFLOWS_PATH = path.join(STORAGE_PATH, "workflows");
-  SETTINGS_PROFILES_PATH = path.join(STORAGE_PATH, "settings-profiles");
-}
-
-// Initialize with active hub
-const masterConfig = loadMasterConfig();
-updateHubPaths(masterConfig.active_hub);
+// Storage paths
+const REPO_ROOT = path.resolve(__dirname, "..");
+const LIBRARY_BASE_PATH = path.join(REPO_ROOT, "MySkillsHUB");
+const LIBRARY_SKILLS_PATH = path.join(LIBRARY_BASE_PATH, "skills");
+const GIT_SYNC_TARGETS = ["MySkillsHUB/skills"];
+const UNGROUPED_FOLDER = "__ungrouped__";
 
 // Ensure directories exist
 function ensureDirectories() {
-  [
-    STORAGE_PATH,
-    CONTEXTS_PATH,
-    SKILLS_PATH,
-    WORKFLOWS_PATH,
-    SETTINGS_PROFILES_PATH,
-  ].forEach((dir) => {
+  [LIBRARY_SKILLS_PATH].forEach((dir) => {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
   });
 }
 
-// Load config
-function loadConfig() {
-  ensureDirectories();
-  if (fs.existsSync(CONFIG_PATH)) {
+function runCommand(command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd || REPO_ROOT,
+      env: options.env || process.env,
+      timeout: options.timeout,
+    });
+
+    let stdout = "";
+    let stderr = "";
+
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on("error", (error) => {
+      reject(error);
+    });
+    child.on("close", (code) => {
+      const result = {
+        code,
+        stdout: stdout.trim(),
+        stderr: stderr.trim(),
+      };
+      if (code === 0) {
+        resolve(result);
+      } else {
+        const error = new Error(
+          result.stderr || result.stdout || `${command} exited with code ${code}`,
+        );
+        error.result = result;
+        reject(error);
+      }
+    });
+  });
+}
+
+function sanitizeSkillName(input, fallback = "imported-skill") {
+  const raw = String(input || "").trim();
+  const cleaned = raw.replace(/[^a-zA-Z0-9_\-.]/g, "_");
+  return cleaned || fallback;
+}
+
+function isPathInside(parentPath, targetPath) {
+  const parent = path.resolve(parentPath);
+  const target = path.resolve(targetPath);
+  return target === parent || target.startsWith(`${parent}${path.sep}`);
+}
+
+function isValidRepoSegment(segment) {
+  if (!/^[A-Za-z0-9_.-]+$/.test(segment)) return false;
+  if (segment === "." || segment === "..") return false;
+  return /[A-Za-z0-9]/.test(segment);
+}
+
+function resolveSkillPath(folderPath, rawSkillName) {
+  const skillName = String(rawSkillName || "").trim();
+  if (!skillName) {
+    throw new Error("Skill name is required");
+  }
+  if (
+    skillName === "." ||
+    skillName === ".." ||
+    skillName.includes("/") ||
+    skillName.includes("\\")
+  ) {
+    throw new Error("Invalid skill name");
+  }
+
+  const skillDir = path.join(folderPath, skillName);
+  if (!isPathInside(folderPath, skillDir)) {
+    throw new Error("Invalid skill path");
+  }
+
+  return { skillName, skillDir };
+}
+
+function parseGitHubRepoUrl(input) {
+  try {
+    const parsed = new URL(String(input || "").trim());
+    if (parsed.protocol !== "https:" || parsed.hostname !== "github.com") {
+      return null;
+    }
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    if (parts.length < 2) return null;
+    const owner = parts[0];
+    const repo = parts[1].replace(/\.git$/i, "");
+    if (!isValidRepoSegment(owner) || !isValidRepoSegment(repo)) {
+      return null;
+    }
+    return { owner, repo, repoUrl: `https://github.com/${owner}/${repo}.git` };
+  } catch (_) {
+    return null;
+  }
+}
+
+function parseSkillsSourceInput(input) {
+  const text = String(input || "").trim();
+  if (!text) return null;
+
+  // https://skills.sh/owner/repo[/skill/path]
+  if (/^https?:\/\//i.test(text)) {
     try {
-      const config = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf-8"));
-
-      // Backward compatibility: migrate old "contexts" to "context_cells"
-      if (config.contexts && !config.context_cells) {
-        config.context_cells = config.contexts;
-        delete config.contexts;
-        // Also migrate skill modes from "default" to "always_loaded"
-        for (const ctx of config.context_cells) {
-          // Remove mode from context cells (no longer used)
-          if (ctx.mode) delete ctx.mode;
-          // Remove description from context cells (no longer used)
-          if (ctx.description !== undefined) delete ctx.description;
-          // Migrate skill modes
-          if (ctx.skills) {
-            for (const skillName in ctx.skills) {
-              if (ctx.skills[skillName].mode === "default") {
-                ctx.skills[skillName].mode = "always_loaded";
-              }
-            }
-          }
-        }
-        saveConfig(config);
+      const parsed = new URL(text);
+      if (
+        parsed.hostname !== "skills.sh" &&
+        parsed.hostname !== "www.skills.sh"
+      ) {
+        return null;
       }
-
-      // Ensure context_cells exists
-      if (!config.context_cells) {
-        config.context_cells = [];
+      const parts = parsed.pathname.split("/").filter(Boolean);
+      if (parts.length < 2) return null;
+      const owner = parts[0];
+      const repo = parts[1];
+      const skill = parts.slice(2).join("/");
+      if (!isValidRepoSegment(owner) || !isValidRepoSegment(repo)) {
+        return null;
       }
-
-      return config;
-    } catch (e) {
-      console.error("Error reading config:", e.message);
+      return {
+        repoUrl: `https://github.com/${owner}/${repo}`,
+        skill: skill || "",
+      };
+    } catch (_) {
+      return null;
     }
   }
-  // Default config
-  const defaultConfig = {
-    storage_path: STORAGE_PATH,
-    context_cells: [],
-    settings: {
-      confirm_delete: true,
-      show_hidden_files: false,
-      auto_expand_folders: false,
-      github_token: null,
-    },
-  };
-  saveConfig(defaultConfig);
-  return defaultConfig;
+
+  // owner/repo[/skill/path]
+  const parts = text.split("/").filter(Boolean);
+  if (parts.length >= 2) {
+    const owner = parts[0];
+    const repo = parts[1];
+    const skill = parts.slice(2).join("/");
+    if (!isValidRepoSegment(owner) || !isValidRepoSegment(repo)) {
+      return null;
+    }
+    return {
+      repoUrl: `https://github.com/${owner}/${repo}`,
+      skill: skill || "",
+    };
+  }
+
+  return null;
 }
 
-// Save config
-function saveConfig(config) {
-  ensureDirectories();
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2), "utf-8");
+function cleanupTempUploads(files = []) {
+  for (const file of files) {
+    if (file?.path && fs.existsSync(file.path)) {
+      try {
+        fs.unlinkSync(file.path);
+      } catch (_) {}
+    }
+  }
 }
 
-// Helper: sanitize name to folder
-function nameToFolder(name) {
-  return name.replace(/\s+/g, "_").replace(/[^a-zA-Z0-9_-]/g, "");
+function cleanupPath(targetPath) {
+  if (!targetPath || !fs.existsSync(targetPath)) return;
+  try {
+    const stats = fs.statSync(targetPath);
+    if (stats.isDirectory()) {
+      fs.rmSync(targetPath, { recursive: true, force: true });
+    } else {
+      fs.unlinkSync(targetPath);
+    }
+  } catch (_) {}
+}
+
+function findPackageRoots(rootDir, markerFiles = []) {
+  const roots = [];
+  const markerSet = new Set(markerFiles);
+
+  function walk(currentDir) {
+    if (!fs.existsSync(currentDir)) return;
+    const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    const filenames = new Set(
+      entries.filter((e) => e.isFile()).map((e) => e.name),
+    );
+    const hasMarker = [...markerSet].some((marker) => filenames.has(marker));
+    if (hasMarker) {
+      roots.push(currentDir);
+      return;
+    }
+
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name === "__MACOSX" || entry.name.startsWith(".")) continue;
+      walk(path.join(currentDir, entry.name));
+    }
+  }
+
+  walk(rootDir);
+  return roots;
+}
+
+function sanitizeSkillFolder(folder) {
+  const clean = String(folder || "").trim();
+  if (!clean) return "";
+  const parts = clean
+    .split(/[\\/]+/)
+    .filter(Boolean)
+    .map((seg) => seg.trim())
+    .map((seg) => seg.replace(/[<>:"|?*\x00-\x1f]/g, "_"))
+    .filter((seg) => seg !== "." && seg !== "..")
+    .filter(Boolean);
+  return parts.join("/");
+}
+
+function hasSkillMarker(dirPath) {
+  return (
+    fs.existsSync(path.join(dirPath, "skill.md")) ||
+    fs.existsSync(path.join(dirPath, "SKILL.md"))
+  );
+}
+
+function resolveLibraryFolderPath(folderInput = "") {
+  const folder = sanitizeSkillFolder(folderInput);
+  const folderPath =
+    folder === UNGROUPED_FOLDER
+      ? LIBRARY_SKILLS_PATH
+      : folder
+        ? path.join(LIBRARY_SKILLS_PATH, folder)
+        : LIBRARY_SKILLS_PATH;
+
+  if (!isPathInside(LIBRARY_SKILLS_PATH, folderPath)) {
+    throw new Error("Invalid folder");
+  }
+
+  return { folder, folderPath };
+}
+
+function listSkillFoldersRecursive(basePath, prefix = "") {
+  if (!fs.existsSync(basePath)) return [];
+
+  const folders = [];
+  const entries = fs.readdirSync(basePath, { withFileTypes: true });
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name.startsWith(".")) continue;
+    const fullPath = path.join(basePath, entry.name);
+    if (hasSkillMarker(fullPath)) continue;
+    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+    folders.push(relative);
+    folders.push(...listSkillFoldersRecursive(fullPath, relative));
+  }
+  return folders;
+}
+
+function countSkillDirsRecursive(basePath) {
+  if (!fs.existsSync(basePath)) return 0;
+  let total = 0;
+  const entries = fs.readdirSync(basePath, { withFileTypes: true });
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name.startsWith(".")) continue;
+    const fullPath = path.join(basePath, entry.name);
+    if (hasSkillMarker(fullPath)) {
+      total += 1;
+      continue;
+    }
+    total += countSkillDirsRecursive(fullPath);
+  }
+  return total;
+}
+
+function listLibrarySkillsInFolder(folder) {
+  const { folderPath, folder: normalizedFolder } = resolveLibraryFolderPath(
+    folder,
+  );
+  if (!fs.existsSync(folderPath)) return [];
+
+  const entries = fs.readdirSync(folderPath, { withFileTypes: true });
+  const scanEntries =
+    normalizedFolder === UNGROUPED_FOLDER
+      ? entries.filter(
+          (e) =>
+            e.isDirectory() && hasSkillMarker(path.join(folderPath, e.name)),
+        )
+      : entries.filter((e) => e.isDirectory());
+
+  return scanEntries
+    .filter((e) => hasSkillMarker(path.join(folderPath, e.name)))
+    .map((e) => {
+      const skillPath = path.join(folderPath, e.name);
+      const { description, hasDescription } = extractSkillDescription(skillPath);
+      const stats = fs.statSync(skillPath);
+
+      return {
+        name: e.name,
+        folder,
+        description,
+        tokens: calculateTokensRecursive(skillPath),
+        hasDescription,
+        created: stats.birthtime,
+        modified: stats.mtime,
+      };
+    });
+}
+
+function canWriteToLibraryFolder(folder) {
+  return !!folder;
 }
 
 function extractSkillDescription(skillDir) {
@@ -171,70 +361,6 @@ function extractSkillDescription(skillDir) {
   }
   try {
     const content = fs.readFileSync(skillFile, "utf-8");
-    const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---/);
-    if (frontmatterMatch) {
-      const frontmatter = frontmatterMatch[1];
-      const descLineMatch = frontmatter.match(/^description:\s*(.*)$/m);
-      if (descLineMatch) {
-        let descValue = descLineMatch[1].trim();
-        const remainingStart = frontmatter.indexOf(descLineMatch[0]) + descLineMatch[0].length;
-        const remaining = frontmatter.slice(remainingStart);
-        
-        if (descValue.startsWith('"')) {
-          let fullDesc = descValue.slice(1);
-          const endMatch = fullDesc.match(/"\s*$/);
-          if (endMatch) {
-            fullDesc = fullDesc.slice(0, endMatch.index);
-          } else {
-            for (const line of remaining.split('\n')) {
-              const lineEndMatch = line.match(/"\s*$/);
-              if (lineEndMatch) {
-                fullDesc += '\n' + line.slice(0, lineEndMatch.index);
-                break;
-              }
-              fullDesc += '\n' + line;
-            }
-          }
-          fullDesc = fullDesc.replace(/\\"/g, '"').replace(/\\'/g, "'");
-          return { description: fullDesc.replace(/\s+/g, ' ').trim(), hasDescription: true };
-        } else if (descValue.startsWith("'")) {
-          let fullDesc = descValue.slice(1);
-          const endMatch = fullDesc.match(/'\s*$/);
-          if (endMatch) {
-            fullDesc = fullDesc.slice(0, endMatch.index);
-          } else {
-            for (const line of remaining.split('\n')) {
-              const lineEndMatch = line.match(/'\s*$/);
-              if (lineEndMatch) {
-                fullDesc += '\n' + line.slice(0, lineEndMatch.index);
-                break;
-              }
-              fullDesc += '\n' + line;
-            }
-          }
-          fullDesc = fullDesc.replace(/\\"/g, '"').replace(/\\'/g, "'");
-          return { description: fullDesc.replace(/\s+/g, ' ').trim(), hasDescription: true };
-        } else {
-          return { description: descValue, hasDescription: true };
-        }
-      }
-    }
-    return { description: "", hasDescription: false };
-  } catch (_) {
-    return { description: "", hasDescription: false };
-  }
-}
-
-function extractWorkflowDescription(workflowDir) {
-  const workflowMdPath = path.join(workflowDir, "workflow.md");
-  const WORKFLOWMdPath = path.join(workflowDir, "WORKFLOW.md");
-  const workflowFile = fs.existsSync(workflowMdPath) ? workflowMdPath : (fs.existsSync(WORKFLOWMdPath) ? WORKFLOWMdPath : null);
-  
-  if (!workflowFile) {
-    return { description: "", hasDescription: false };
-  }
-  try {
-    const content = fs.readFileSync(workflowFile, "utf-8");
     const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---/);
     if (frontmatterMatch) {
       const frontmatter = frontmatterMatch[1];
@@ -365,189 +491,146 @@ function calculateTokensRecursive(dirPath) {
   return count;
 }
 
-// ──────────────────────── CONTEXT ENDPOINTS ────────────────────────
-
-// GET /api/contexts – list all context cells
-app.get("/api/contexts", (req, res) => {
-  const config = loadConfig();
-  res.json(config.context_cells || []);
-});
-
-// POST /api/contexts – create a new context
-app.post("/api/contexts", (req, res) => {
-  const { name } = req.body;
-  if (!name) return res.status(400).json({ error: "Name is required" });
-
-  const config = loadConfig();
-  if (!config.context_cells) config.context_cells = [];
-  if (config.context_cells.some((c) => c.name === name)) {
-    return res.status(409).json({ error: "Context already exists" });
-  }
-
-  const folder = nameToFolder(name);
-  const contextDir = path.join(CONTEXTS_PATH, folder);
-  fs.mkdirSync(contextDir, { recursive: true });
-
-  const context = {
-    name,
-    folder,
-    created_at: new Date().toISOString(),
-    enabled: true,
-    skills: {},
-  };
-
-  config.context_cells.push(context);
-  saveConfig(config);
-  res.status(201).json(context);
-});
-
-// DELETE /api/contexts/:name – delete a context
-app.delete("/api/contexts/:name", (req, res) => {
-  const config = loadConfig();
-  const idx = config.context_cells.findIndex((c) => c.name === req.params.name);
-  if (idx === -1) return res.status(404).json({ error: "Context not found" });
-
-  const context = config.context_cells[idx];
-  const contextDir = path.join(CONTEXTS_PATH, context.folder);
-
-  // Remove folder
-  if (fs.existsSync(contextDir)) {
-    fs.rmSync(contextDir, { recursive: true, force: true });
-  }
-
-  config.context_cells.splice(idx, 1);
-  saveConfig(config);
-  res.json({ success: true });
-});
-
-// PATCH /api/contexts/:name/toggle – update enabled
-app.patch("/api/contexts/:name/toggle", (req, res) => {
-  const config = loadConfig();
-  const context = config.context_cells.find((c) => c.name === req.params.name);
-  if (!context) return res.status(404).json({ error: "Context not found" });
-
-  if (req.body.enabled !== undefined) context.enabled = req.body.enabled;
-
-  saveConfig(config);
-  res.json(context);
-});
-
-// GET /api/contexts/:name/skills – list skills in a context cell
-app.get("/api/contexts/:name/skills", (req, res) => {
-  const config = loadConfig();
-  const context = config.context_cells.find((c) => c.name === req.params.name);
-  if (!context) return res.status(404).json({ error: "Context not found" });
-
-  const contextDir = path.join(CONTEXTS_PATH, context.folder);
-  if (!fs.existsSync(contextDir)) return res.json([]);
-
-  // Skills are subdirectories of the context folder, but exclude workflows
-  const entries = fs.readdirSync(contextDir, { withFileTypes: true });
-  const skills = entries
-    .filter((e) => e.isDirectory())
-    .map((e) => {
-      // Check if this directory is a workflow by looking for specific workflow files
-      const itemPath = path.join(contextDir, e.name);
-      const itemFiles = fs.readdirSync(itemPath);
-      const isWorkflow = itemFiles.some(
-        (file) =>
-          file === "workflow.json" ||
-          file === "workflow.yaml" ||
-          file === "workflow.yml" ||
-          file === "workflow.md",
-      );
-
-      // Only process as skill if it's not a workflow and is in the skills config
-      if (
-        isWorkflow ||
-        !(context.skills && context.skills.hasOwnProperty(e.name))
-      ) {
-        return null; // Not a skill, skip
-      }
-
-      const skillToggle = context.skills[e.name] || {
-        enabled: true,
-        mode: "always_loaded",
-      };
-      const { description, hasDescription } = extractSkillDescription(
-        path.join(contextDir, e.name)
-      );
-
-      const skillPath = path.join(contextDir, e.name);
-      const tokens = calculateTokensRecursive(skillPath);
-
-      return {
-        name: e.name,
-        description,
-        enabled: skillToggle.enabled !== undefined ? skillToggle.enabled : true,
-        mode: skillToggle.mode || "always_loaded",
-        tokens,
-        hasDescription,
-      };
-    })
-    .filter(Boolean); // Remove null values
-
-  res.json(skills);
-});
-
-// PATCH /api/contexts/:contextName/skills/:skillName/toggle
-app.patch("/api/contexts/:contextName/skills/:skillName/toggle", (req, res) => {
-  const config = loadConfig();
-  const context = config.context_cells.find(
-    (c) => c.name === req.params.contextName,
-  );
-  if (!context) return res.status(404).json({ error: "Context not found" });
-
-  if (!context.skills) context.skills = {};
-  if (!context.skills[req.params.skillName]) {
-    context.skills[req.params.skillName] = {
-      enabled: true,
-      mode: "always_loaded",
-    };
-  }
-
-  const skill = context.skills[req.params.skillName];
-  if (req.body.enabled !== undefined) skill.enabled = req.body.enabled;
-  if (req.body.mode !== undefined) skill.mode = req.body.mode;
-
-  saveConfig(config);
-  res.json(skill);
-});
-
 // ──────────────────────── LIBRARY SKILL ENDPOINTS ────────────────────────
 
-// GET /api/skills – list all library skills
+// GET /api/skills/folders – list all skill folders (recursive)
+app.get("/api/skills/folders", (req, res) => {
+  if (!fs.existsSync(LIBRARY_SKILLS_PATH)) {
+    return res.json({ folders: [] });
+  }
+
+  const folders = listSkillFoldersRecursive(LIBRARY_SKILLS_PATH);
+  if (listLibrarySkillsInFolder(UNGROUPED_FOLDER).length > 0) {
+    folders.unshift(UNGROUPED_FOLDER);
+  }
+  folders.sort((a, b) => a.localeCompare(b));
+
+  res.json({ folders });
+});
+
+// POST /api/skills/folders – create folder (supports parent folder)
+app.post("/api/skills/folders", (req, res) => {
+  const rawFolder = String(req.body?.folder || "").trim();
+  const folderName = sanitizeSkillFolder(rawFolder);
+  let parent = sanitizeSkillFolder(req.body?.parent);
+  if (parent === UNGROUPED_FOLDER) {
+    parent = "";
+  }
+
+  if (!folderName) {
+    return res.status(400).json({ error: "Folder is required" });
+  }
+  if (folderName.includes("/")) {
+    return res
+      .status(400)
+      .json({ error: "Folder name must be a single segment" });
+  }
+
+  const { folderPath: parentPath } = resolveLibraryFolderPath(parent);
+  if (parent && !fs.existsSync(parentPath)) {
+    return res.status(404).json({ error: "Parent folder not found" });
+  }
+
+  const folder = parent ? `${parent}/${folderName}` : folderName;
+  const { folderPath } = resolveLibraryFolderPath(folder);
+  if (fs.existsSync(folderPath)) {
+    return res.status(409).json({ error: "Folder already exists" });
+  }
+
+  fs.mkdirSync(folderPath, { recursive: true });
+  res.status(201).json({ success: true, folder });
+});
+
+// PATCH /api/skills/folders – rename folder (keeps parent, changes leaf name)
+app.patch("/api/skills/folders", (req, res) => {
+  const folder = sanitizeSkillFolder(req.body?.folder);
+  const newName = sanitizeSkillFolder(req.body?.newName);
+
+  if (!folder || folder === UNGROUPED_FOLDER) {
+    return res.status(400).json({ error: "Folder is required" });
+  }
+  if (!newName) {
+    return res.status(400).json({ error: "New folder name is required" });
+  }
+  if (newName.includes("/")) {
+    return res
+      .status(400)
+      .json({ error: "New folder name must be a single segment" });
+  }
+  if (newName === UNGROUPED_FOLDER) {
+    return res.status(400).json({ error: "Invalid folder name" });
+  }
+
+  const { folderPath: sourcePath } = resolveLibraryFolderPath(folder);
+  if (!fs.existsSync(sourcePath)) {
+    return res.status(404).json({ error: "Folder not found" });
+  }
+
+  const segments = folder.split("/").filter(Boolean);
+  const parent = segments.slice(0, -1).join("/");
+  const targetFolder = parent ? `${parent}/${newName}` : newName;
+  if (targetFolder === folder) {
+    return res.json({ success: true, folder, oldFolder: folder });
+  }
+
+  const { folderPath: targetPath } = resolveLibraryFolderPath(targetFolder);
+  if (fs.existsSync(targetPath)) {
+    return res.status(409).json({ error: "Target folder already exists" });
+  }
+
+  fs.renameSync(sourcePath, targetPath);
+  return res.json({ success: true, folder: targetFolder, oldFolder: folder });
+});
+
+// DELETE /api/skills/folders – delete folder recursively (including all skills)
+app.delete("/api/skills/folders", (req, res) => {
+  const folder = sanitizeSkillFolder(req.query?.folder || req.body?.folder);
+
+  if (!folder || folder === UNGROUPED_FOLDER) {
+    return res.status(400).json({ error: "Folder is required" });
+  }
+
+  const { folderPath } = resolveLibraryFolderPath(folder);
+  if (!fs.existsSync(folderPath)) {
+    return res.status(404).json({ error: "Folder not found" });
+  }
+  if (!fs.statSync(folderPath).isDirectory()) {
+    return res.status(400).json({ error: "Folder path is not a directory" });
+  }
+
+  const deletedSkills = countSkillDirsRecursive(folderPath);
+  fs.rmSync(folderPath, { recursive: true, force: true });
+  return res.json({ success: true, folder, deletedSkills });
+});
+
+// GET /api/skills – list all library skills (supports ?folder=xxx)
 app.get("/api/skills", (req, res) => {
-  if (!fs.existsSync(SKILLS_PATH)) return res.json([]);
+  const { folder, folderPath } = resolveLibraryFolderPath(req.query.folder);
+  if (!folder) return res.json([]);
+  if (!fs.existsSync(folderPath)) return res.json([]);
+  res.json(listLibrarySkillsInFolder(folder));
+});
 
-  const entries = fs.readdirSync(SKILLS_PATH, { withFileTypes: true });
-  const skills = entries
-    .filter((e) => e.isDirectory())
-    .map((e) => {
-      const skillPath = path.join(SKILLS_PATH, e.name);
-      const { description, hasDescription } = extractSkillDescription(skillPath);
-
-      const stats = fs.statSync(skillPath);
-      const created = stats.birthtime;
-      const modified = stats.mtime;
-      const tokens = calculateTokensRecursive(skillPath);
-
-      return {
-        name: e.name,
-        description,
-        tokens,
-        hasDescription,
-        created,
-        modified,
-      };
-    });
-
+// GET /api/skills/all – list all skills with folder info (for global search/sort)
+app.get("/api/skills/all", (req, res) => {
+  if (!fs.existsSync(LIBRARY_SKILLS_PATH)) return res.json([]);
+  const folders = listSkillFoldersRecursive(LIBRARY_SKILLS_PATH);
+  const skills = [
+    ...listLibrarySkillsInFolder(UNGROUPED_FOLDER),
+    ...folders.flatMap((folder) => listLibrarySkillsInFolder(folder)),
+  ];
   res.json(skills);
 });
 
 // GET /api/skills/:name/files – list files in a skill
 app.get("/api/skills/:name/files", (req, res) => {
-  const skillDir = path.join(SKILLS_PATH, req.params.name);
+  const { folderPath } = resolveLibraryFolderPath(req.query.folder);
+  let skillDir;
+  try {
+    ({ skillDir } = resolveSkillPath(folderPath, req.params.name));
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
   if (!fs.existsSync(skillDir))
     return res.status(404).json({ error: "Skill not found" });
   res.json(listFilesRecursive(skillDir, skillDir));
@@ -555,12 +638,16 @@ app.get("/api/skills/:name/files", (req, res) => {
 
 // GET /api/skills/:name/files/* – read a specific skill file
 app.get("/api/skills/:name/file/*", (req, res) => {
+  const { folderPath } = resolveLibraryFolderPath(req.query.folder);
   const relativePath = req.params[0];
-  const filePath = path.join(SKILLS_PATH, req.params.name, relativePath);
-
-  // Security: ensure path stays within skill dir
-  const skillDir = path.join(SKILLS_PATH, req.params.name);
-  if (!path.resolve(filePath).startsWith(path.resolve(skillDir))) {
+  let skillDir;
+  try {
+    ({ skillDir } = resolveSkillPath(folderPath, req.params.name));
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+  const filePath = path.join(skillDir, relativePath);
+  if (!isPathInside(skillDir, filePath)) {
     return res.status(403).json({ error: "Invalid path" });
   }
 
@@ -577,11 +664,16 @@ app.get("/api/skills/:name/file/*", (req, res) => {
 
 // PUT /api/skills/:name/file/* – write/update a skill file
 app.put("/api/skills/:name/file/*", (req, res) => {
+  const { folderPath } = resolveLibraryFolderPath(req.query.folder);
   const relativePath = req.params[0];
-  const filePath = path.join(SKILLS_PATH, req.params.name, relativePath);
-
-  const skillDir = path.join(SKILLS_PATH, req.params.name);
-  if (!path.resolve(filePath).startsWith(path.resolve(skillDir))) {
+  let skillDir;
+  try {
+    ({ skillDir } = resolveSkillPath(folderPath, req.params.name));
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+  const filePath = path.join(skillDir, relativePath);
+  if (!isPathInside(skillDir, filePath)) {
     return res.status(403).json({ error: "Invalid path" });
   }
 
@@ -599,11 +691,16 @@ app.put("/api/skills/:name/file/*", (req, res) => {
 
 // DELETE /api/skills/:name/file/* – delete a skill file
 app.delete("/api/skills/:name/file/*", (req, res) => {
+  const { folderPath } = resolveLibraryFolderPath(req.query.folder);
   const relativePath = req.params[0];
-  const filePath = path.join(SKILLS_PATH, req.params.name, relativePath);
-
-  const skillDir = path.join(SKILLS_PATH, req.params.name);
-  if (!path.resolve(filePath).startsWith(path.resolve(skillDir))) {
+  let skillDir;
+  try {
+    ({ skillDir } = resolveSkillPath(folderPath, req.params.name));
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+  const filePath = path.join(skillDir, relativePath);
+  if (!isPathInside(skillDir, filePath)) {
     return res.status(403).json({ error: "Invalid path" });
   }
 
@@ -628,26 +725,54 @@ app.post("/api/skills", (req, res) => {
   const { name } = req.body;
   if (!name) return res.status(400).json({ error: "Name is required" });
 
-  const skillDir = path.join(SKILLS_PATH, name);
-  if (fs.existsSync(skillDir))
-    return res.status(409).json({ error: "Skill already exists" });
+  const { folder, folderPath } = resolveLibraryFolderPath(req.body?.folder);
+  if (!canWriteToLibraryFolder(folder)) {
+    return res.status(400).json({ error: "Folder is required" });
+  }
+  if (!fs.existsSync(folderPath)) fs.mkdirSync(folderPath, { recursive: true });
 
-  fs.mkdirSync(skillDir, { recursive: true });
+  let skillName;
+  let skillDir;
+  try {
+    ({ skillName, skillDir } = resolveSkillPath(folderPath, name));
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
+  if (fs.existsSync(skillDir)) {
+    return res.status(409).json({ error: "Skill already exists" });
+  }
+
+  try {
+    fs.mkdirSync(skillDir);
+  } catch (e) {
+    if (e.code === "EEXIST") {
+      return res.status(409).json({ error: "Skill already exists" });
+    }
+    return res.status(500).json({ error: "Failed to create skill folder" });
+  }
+
   fs.writeFileSync(
     path.join(skillDir, "skill.md"),
-    `---\nname: ${name}\ndescription: Description of the ${name} skill.\n---\n\n# ${name}\n\nMain skill instructions go here.`,
+    `---\nname: ${skillName}\ndescription: Description of the ${skillName} skill.\n---\n\n# ${skillName}\n\nMain skill instructions go here.`,
     "utf-8",
   );
 
   res.status(201).json({
-    name,
-    description: `Description of the ${name} skill.`,
+    name: skillName,
+    folder,
+    description: `Description of the ${skillName} skill.`,
   });
 });
 
 // DELETE /api/skills/:name – delete a skill
 app.delete("/api/skills/:name", (req, res) => {
-  const skillDir = path.join(SKILLS_PATH, req.params.name);
+  const { folderPath } = resolveLibraryFolderPath(req.query.folder);
+  let skillDir;
+  try {
+    ({ skillDir } = resolveSkillPath(folderPath, req.params.name));
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
   if (!fs.existsSync(skillDir))
     return res.status(404).json({ error: "Skill not found" });
 
@@ -655,128 +780,154 @@ app.delete("/api/skills/:name", (req, res) => {
   res.json({ success: true });
 });
 
-// POST /api/skills/import/github – import from GitHub
-app.post("/api/skills/import/github", (req, res) => {
-  const { url, name } = req.body;
-  console.log(`DEBUG: GitHub import request: URL=${url}, Name=${name}`);
-  if (!url) return res.status(400).json({ error: "URL is required" });
+// GET /api/skills/:name/download – download a skill as zip
+app.get("/api/skills/:name/download", async (req, res) => {
+  const { folderPath } = resolveLibraryFolderPath(req.query.folder);
+  let skillName;
+  let skillDir;
+  try {
+    ({ skillName, skillDir } = resolveSkillPath(folderPath, req.params.name));
+  } catch (e) {
+    return res.status(400).json({ error: e.message });
+  }
 
-  // Check if URL is a GitHub tree URL (specific folder in repo)
+  if (!isPathInside(folderPath, skillDir)) {
+    return res.status(403).json({ error: "Invalid path" });
+  }
+  if (!fs.existsSync(skillDir)) {
+    return res.status(404).json({ error: "Skill not found" });
+  }
+
+  const safeName = String(skillName || "skill").replace(/[^a-zA-Z0-9_.-]/g, "_");
+  const tempZipPath = path.join(
+    os.tmpdir(),
+    `skill-download-${Date.now()}-${Math.random().toString(36).slice(2, 10)}.zip`,
+  );
+
+  try {
+    await runCommand("zip", ["-r", "-q", tempZipPath, skillName], {
+      cwd: folderPath,
+    });
+  } catch (e) {
+    cleanupPath(tempZipPath);
+    return res.status(500).json({
+      error: "Failed to create zip archive",
+      detail: e.message,
+    });
+  }
+
+  return res.download(tempZipPath, `${safeName}.zip`, () => {
+    cleanupPath(tempZipPath);
+  });
+});
+
+// POST /api/skills/import/github – import from GitHub
+app.post("/api/skills/import/github", async (req, res) => {
+  const { url, name } = req.body || {};
+  const { folder, folderPath: skillFolderPath } = resolveLibraryFolderPath(
+    req.body?.folder,
+  );
+  if (!canWriteToLibraryFolder(folder)) {
+    return res.status(400).json({ error: "Folder is required" });
+  }
+  if (!fs.existsSync(skillFolderPath)) {
+    fs.mkdirSync(skillFolderPath, { recursive: true });
+  }
+  if (!url) return res.status(400).json({ error: "URL is required" });
+  console.log(`DEBUG: GitHub import request: URL=${url}, Name=${name}`);
+
   const githubTreeRegex =
     /^https:\/\/github\.com\/([^\/]+)\/([^\/]+)\/tree\/([^\/]+)\/(.+)$/;
-  const match = url.match(githubTreeRegex);
+  const treeMatch = String(url).trim().match(githubTreeRegex);
 
-  if (match) {
-    // Handle GitHub tree URL: extract owner, repo, branch, path
-    const [, owner, repo, branch, folderPath] = match;
-
-    // Extract name from folder path if not provided
-    let cleanName = name || path.basename(folderPath);
-    cleanName = cleanName.replace(/[^a-zA-Z0-9_\-\.]/g, "_");
-
-    const skillDir = path.join(SKILLS_PATH, cleanName);
+  if (treeMatch) {
+    const [, owner, repo, branch, repoFolderPath] = treeMatch;
+    const cleanName = sanitizeSkillName(
+      name || path.basename(repoFolderPath),
+      "imported-skill",
+    );
+    const skillDir = path.join(skillFolderPath, cleanName);
     if (fs.existsSync(skillDir)) {
-      console.log(`DEBUG: Skill directory already exists: ${skillDir}`);
-      return res
-        .status(409)
-        .json({ error: `Skill "${cleanName}" already exists` });
+      return res.status(409).json({ error: `Skill "${cleanName}" already exists` });
     }
 
-    // Create temporary directory for download
     const tempDir = path.join(
       os.tmpdir(),
-      `github-download-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+      `github-download-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
     );
-
-    // Use GitHub API to get the archive
+    const zipPath = `${tempDir}.zip`;
     const archiveUrl = `https://api.github.com/repos/${owner}/${repo}/zipball/${branch}`;
 
-    // Download and extract the repository
-    exec(
-      `curl -L "${archiveUrl}" -o "${tempDir}.zip"`,
-      (err, stdout, stderr) => {
-        if (err) {
-          console.error("Download error:", stderr);
-          return res.status(500).json({ error: "Download failed: " + stderr });
-        }
+    try {
+      await runCommand("curl", ["-L", archiveUrl, "-o", zipPath], {
+        timeout: 120000,
+      });
+      await runCommand("unzip", ["-q", zipPath, "-d", tempDir], {
+        timeout: 120000,
+      });
 
-        // Extract the zip file
-        exec(
-          `unzip -q "${tempDir}.zip" -d "${tempDir}"`,
-          (err, stdout, stderr) => {
-            if (err) {
-              console.error("Extract error:", stderr);
-              return res
-                .status(500)
-                .json({ error: "Extract failed: " + stderr });
-            }
-
-            // Find the extracted folder (GitHub archives include a top-level folder with repo info)
-            const extractedDirs = fs
-              .readdirSync(tempDir, { withFileTypes: true })
-              .filter((dirent) => dirent.isDirectory());
-
-            if (extractedDirs.length === 0) {
-              return res
-                .status(500)
-                .json({ error: "No directories found in archive" });
-            }
-
-            // The first directory is the one we want (GitHub archive format)
-            const extractedRepoDir = path.join(tempDir, extractedDirs[0].name);
-            const sourcePath = path.join(extractedRepoDir, folderPath);
-
-            if (!fs.existsSync(sourcePath)) {
-              return res.status(500).json({
-                error: `Path does not exist in repository: ${folderPath}`,
-              });
-            }
-
-            // Copy the specific folder to the skill directory
-            fs.cpSync(sourcePath, skillDir, { recursive: true });
-
-            // Clean up temp files
-            fs.rmSync(`${tempDir}.zip`);
-            fs.rmSync(tempDir, { recursive: true, force: true });
-
-            res.json({ success: true, name: cleanName });
-          },
-        );
-      },
-    );
-  } else {
-    // Handle regular git repository URL
-    // Extract name provided or from repo
-    let cleanName = name || path.basename(url, ".git");
-    cleanName = cleanName.replace(/[^a-zA-Z0-9_\-\.]/g, "_");
-
-    const skillDir = path.join(SKILLS_PATH, cleanName);
-    if (fs.existsSync(skillDir)) {
-      console.log(`DEBUG: Skill directory already exists: ${skillDir}`);
-      return res
-        .status(409)
-        .json({ error: `Skill "${cleanName}" already exists` });
-    }
-
-    // Clone
-    console.log(`DEBUG: Cloning ${url} to ${skillDir}`);
-    exec(`git clone "${url}" "${skillDir}"`, (err, stdout, stderr) => {
-      if (err) {
-        console.error("Git clone error:", stderr);
-        return res.status(500).json({ error: "Git clone failed: " + stderr });
+      const extractedDirs = fs
+        .readdirSync(tempDir, { withFileTypes: true })
+        .filter((dirent) => dirent.isDirectory());
+      if (extractedDirs.length === 0) {
+        return res.status(500).json({ error: "No directories found in archive" });
       }
-      console.log(`DEBUG: Clone successful. stdout: ${stdout}`);
-      // Remove .git folder
-      fs.rmSync(path.join(skillDir, ".git"), { recursive: true, force: true });
 
-      res.json({ success: true, name: cleanName });
+      const extractedRepoDir = path.join(tempDir, extractedDirs[0].name);
+      const sourcePath = path.join(extractedRepoDir, repoFolderPath);
+      if (!fs.existsSync(sourcePath)) {
+        return res.status(500).json({
+          error: `Path does not exist in repository: ${repoFolderPath}`,
+        });
+      }
+
+      fs.cpSync(sourcePath, skillDir, { recursive: true });
+      return res.json({ success: true, name: cleanName, folder });
+    } catch (e) {
+      cleanupPath(skillDir);
+      return res.status(500).json({
+        error: "GitHub tree import failed: " + e.message,
+      });
+    } finally {
+      cleanupPath(zipPath);
+      cleanupPath(tempDir);
+    }
+  }
+
+  const repoInfo = parseGitHubRepoUrl(url);
+  if (!repoInfo) {
+    return res.status(400).json({
+      error: "Invalid GitHub repository URL (must be https://github.com/owner/repo)",
     });
+  }
+
+  const cleanName = sanitizeSkillName(name || repoInfo.repo, "imported-skill");
+  const skillDir = path.join(skillFolderPath, cleanName);
+  if (fs.existsSync(skillDir)) {
+    return res.status(409).json({ error: `Skill "${cleanName}" already exists` });
+  }
+
+  try {
+    console.log(`DEBUG: Cloning ${repoInfo.repoUrl} to ${skillDir}`);
+    await runCommand("git", ["clone", repoInfo.repoUrl, skillDir], {
+      timeout: 180000,
+    });
+    cleanupPath(path.join(skillDir, ".git"));
+    return res.json({ success: true, name: cleanName, folder });
+  } catch (e) {
+    cleanupPath(skillDir);
+    return res.status(500).json({ error: "Git clone failed: " + e.message });
   }
 });
 
 // POST /api/skills/import/skillssh – import from Skills.sh
 app.post("/api/skills/import/skillssh", async (req, res) => {
   let { skillPath } = req.body;
+  const { folder, folderPath } = resolveLibraryFolderPath(req.body?.folder);
+  if (!canWriteToLibraryFolder(folder)) {
+    return res.status(400).json({ error: "Folder is required" });
+  }
+  if (!fs.existsSync(folderPath)) fs.mkdirSync(folderPath, { recursive: true });
   console.log(`DEBUG: Skills.sh import request (raw): skillPath=${skillPath}`);
   if (!skillPath)
     return res.status(400).json({ error: "Skill path is required" });
@@ -796,123 +947,103 @@ app.post("/api/skills/import/skillssh", async (req, res) => {
     `DEBUG: Skills.sh import request (cleaned): skillPath=${skillPath}`,
   );
 
-  const tempDir = path.join(
-    os.tmpdir(),
-    `skillssh-download-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
-  );
-  fs.mkdirSync(tempDir, { recursive: true });
-
-  // Build the npx skills add command
-  let npxCommand;
-  if (skillPath.match(/^https?:\/\/skills\.sh\//)) {
-    // Extract owner/repo/skill from skills.sh URL
-    const urlParts = skillPath
-      .replace(/^https?:\/\/skills\.sh\//, "")
-      .split("/")
-      .filter(Boolean);
-    if (urlParts.length >= 2) {
-      const ownerRepo = `${urlParts[0]}/${urlParts[1]}`;
-      npxCommand = `npx skills add https://github.com/${ownerRepo}${urlParts.length >= 3 ? ` --skill ${urlParts.slice(2).join("/")}` : ""} --all`;
-    } else {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-      return res.status(400).json({ error: "Invalid skills.sh URL format" });
-    }
-  } else if (skillPath.match(/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+/)) {
-    // Direct owner/repo format
-    const parts = skillPath.split("/").filter(Boolean);
-    npxCommand = `npx skills add https://github.com/${parts[0]}/${parts[1]}${parts.length > 2 ? ` --skill ${parts.slice(2).join("/")}` : ""} --all`;
-  } else {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+  const parsedSource = parseSkillsSourceInput(skillPath);
+  if (!parsedSource) {
     return res.status(400).json({
       error: "Invalid skill path format. Use skills.sh URL or owner/repo",
     });
   }
 
-  console.log(
-    `DEBUG: Running: cd "${tempDir}" && DISABLE_TELEMETRY=1 ${npxCommand} 2>&1`,
+  const tempDir = path.join(
+    os.tmpdir(),
+    `skillssh-download-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
   );
+  fs.mkdirSync(tempDir, { recursive: true });
 
-  exec(
-    `cd "${tempDir}" && DISABLE_TELEMETRY=1 ${npxCommand} 2>&1`,
-    { timeout: 180000 },
-    (err, stdout, stderr) => {
-      console.log(`DEBUG: npx skills output:\n${stdout}`);
+  const npxArgs = ["skills", "add", parsedSource.repoUrl];
+  if (parsedSource.skill) {
+    npxArgs.push("--skill", parsedSource.skill);
+  }
+  npxArgs.push("--all");
 
-      // Check for .agents/skills directory where skills CLI installs
-      const skillsDir = path.join(tempDir, ".agents", "skills");
+  try {
+    const result = await runCommand("npx", npxArgs, {
+      cwd: tempDir,
+      timeout: 180000,
+      env: {
+        ...process.env,
+        DISABLE_TELEMETRY: "1",
+      },
+    });
+    console.log(`DEBUG: npx skills output:\n${result.stdout}`);
 
-      if (!fs.existsSync(skillsDir)) {
-        // Try other common locations
-        const altDirs = [
-          path.join(tempDir, ".skills"),
-          path.join(tempDir, ".claude", "skills"),
-        ];
+    let skillsDir = path.join(tempDir, ".agents", "skills");
+    if (!fs.existsSync(skillsDir)) {
+      const altDirs = [
+        path.join(tempDir, ".skills"),
+        path.join(tempDir, ".claude", "skills"),
+      ];
+      const foundAlt = altDirs.find((dir) => fs.existsSync(dir));
+      if (foundAlt) {
+        skillsDir = foundAlt;
+        console.log(`DEBUG: Found skills at alternative location: ${foundAlt}`);
+      }
+    }
 
-        for (const altDir of altDirs) {
-          if (fs.existsSync(altDir)) {
-            console.log(
-              `DEBUG: Found skills at alternative location: ${altDir}`,
-            );
-            break;
-          }
-        }
+    if (!fs.existsSync(skillsDir)) {
+      const output = `${result.stdout}\n${result.stderr || ""}`;
+      const errorMsg = output.includes("No valid skills found")
+        ? "No valid skills found. The package may not contain properly formatted skills."
+        : "Failed to install skills";
+      return res.status(500).json({ error: errorMsg });
+    }
 
-        if (!fs.existsSync(skillsDir)) {
-          fs.rmSync(tempDir, { recursive: true, force: true });
-          const errorMsg = stdout.includes("No valid skills found")
-            ? "No valid skills found. The package may not contain properly formatted skills."
-            : `Failed to install skills: ${err?.message || "Unknown error"}`;
-          return res.status(500).json({ error: errorMsg });
-        }
+    const skillDirs = fs
+      .readdirSync(skillsDir, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name);
+    console.log(`DEBUG: Installed skills: ${skillDirs.join(", ")}`);
+
+    if (skillDirs.length === 0) {
+      return res.status(500).json({ error: "No skills were installed" });
+    }
+
+    const importedSkills = [];
+    for (const skillName of skillDirs) {
+      const sourceDir = path.join(skillsDir, skillName);
+      const destDir = path.join(folderPath, skillName);
+
+      if (fs.existsSync(destDir)) {
+        console.log(`DEBUG: Skill "${skillName}" already exists, skipping`);
+        continue;
       }
 
-      // Get all installed skills
-      const skillDirs = fs
-        .readdirSync(skillsDir, { withFileTypes: true })
-        .filter((e) => e.isDirectory())
-        .map((e) => e.name);
+      fs.cpSync(sourceDir, destDir, { recursive: true });
+      importedSkills.push(skillName);
+      console.log(`DEBUG: Imported skill: ${skillName}`);
+    }
 
-      console.log(`DEBUG: Installed skills: ${skillDirs.join(", ")}`);
+    if (importedSkills.length === 0) {
+      return res.status(409).json({ error: "All skills already exist in library" });
+    }
 
-      if (skillDirs.length === 0) {
-        fs.rmSync(tempDir, { recursive: true, force: true });
-        return res.status(500).json({ error: "No skills were installed" });
-      }
-
-      const importedSkills = [];
-      for (const skillName of skillDirs) {
-        const sourceDir = path.join(skillsDir, skillName);
-        const destDir = path.join(SKILLS_PATH, skillName);
-
-        if (fs.existsSync(destDir)) {
-          console.log(`DEBUG: Skill "${skillName}" already exists, skipping`);
-          continue;
-        }
-
-        fs.cpSync(sourceDir, destDir, { recursive: true });
-        importedSkills.push(skillName);
-        console.log(`DEBUG: Imported skill: ${skillName}`);
-      }
-
-      fs.rmSync(tempDir, { recursive: true, force: true });
-
-      if (importedSkills.length === 0) {
-        return res
-          .status(409)
-          .json({ error: "All skills already exist in library" });
-      }
-
-      res.json({
-        success: true,
-        name: importedSkills[0],
-        skills: importedSkills,
-        message:
-          importedSkills.length > 1
-            ? `Imported ${importedSkills.length} skills: ${importedSkills.join(", ")}`
-            : `Imported skill: ${importedSkills[0]}`,
-      });
-    },
-  );
+    return res.json({
+      success: true,
+      name: importedSkills[0],
+      folder,
+      skills: importedSkills,
+      message:
+        importedSkills.length > 1
+          ? `Imported ${importedSkills.length} skills: ${importedSkills.join(", ")}`
+          : `Imported skill: ${importedSkills[0]}`,
+    });
+  } catch (e) {
+    return res.status(500).json({
+      error: "Failed to install skills: " + e.message,
+    });
+  } finally {
+    cleanupPath(tempDir);
+  }
 });
 
 // POST /api/skills/import/files – upload folder contents
@@ -922,6 +1053,12 @@ app.post("/api/skills/import/files", upload.array("files"), (req, res) => {
   );
 
   const { skillName } = req.body; // paths is JSON string array
+  const { folder, folderPath } = resolveLibraryFolderPath(req.body?.folder);
+  if (!canWriteToLibraryFolder(folder)) {
+    cleanupTempUploads(req.files);
+    return res.status(400).json({ error: "Folder is required" });
+  }
+  if (!fs.existsSync(folderPath)) fs.mkdirSync(folderPath, { recursive: true });
   let filePaths = [];
   try {
     filePaths = JSON.parse(req.body.paths || "[]");
@@ -935,15 +1072,17 @@ app.post("/api/skills/import/files", upload.array("files"), (req, res) => {
 
   if (!skillName || !req.files || req.files.length === 0) {
     console.log("DEBUG: Missing skillName or files");
+    cleanupTempUploads(req.files);
     return res.status(400).json({ error: "Missing skill name or files" });
   }
 
   const cleanName = skillName.replace(/[^a-zA-Z0-9_\-\.]/g, "_");
-  const skillDir = path.join(SKILLS_PATH, cleanName);
+  const skillDir = path.join(folderPath, cleanName);
 
   if (fs.existsSync(skillDir)) {
     // Allow overwriting/merging? For now, if "new skill", check conflict. If generic import, maybe merge.
     // Let's assume this is "Create new skill from folder".
+    cleanupTempUploads(req.files);
     return res
       .status(409)
       .json({ error: `Skill "${cleanName}" already exists` });
@@ -952,12 +1091,22 @@ app.post("/api/skills/import/files", upload.array("files"), (req, res) => {
   fs.mkdirSync(skillDir, { recursive: true });
 
   try {
-    req.files.forEach((file, index) => {
-      // Use provided relative path or fallback to originalname
-      const relativePath = (filePaths[index] || file.originalname).replace(
-        /^\//,
-        "",
-      ); // remove leading slash
+    const resolvedPaths = req.files.map((file, index) =>
+      (filePaths[index] || file.originalname).replace(/^[/\\]+/, ""),
+    );
+
+    if (resolvedPaths.some((p) => p.toLowerCase().endsWith(".zip"))) {
+      cleanupTempUploads(req.files);
+      fs.rmSync(skillDir, { recursive: true, force: true });
+      return res.status(400).json({
+        error:
+          "Zip archives are not supported in folder import. Please extract them first.",
+      });
+    }
+
+    for (let index = 0; index < req.files.length; index += 1) {
+      const file = req.files[index];
+      const relativePath = resolvedPaths[index];
       const destPath = path.join(skillDir, relativePath);
 
       console.log(
@@ -965,8 +1114,10 @@ app.post("/api/skills/import/files", upload.array("files"), (req, res) => {
       );
 
       // Security check
-      if (!path.resolve(destPath).startsWith(path.resolve(skillDir))) {
+      if (!isPathInside(skillDir, destPath)) {
         console.warn(`DEBUG: Path traversal detected: ${destPath}`);
+        cleanupTempUploads(req.files.slice(index));
+        fs.rmSync(skillDir, { recursive: true, force: true });
         return res.status(403).json({ error: "Invalid path" });
       }
 
@@ -989,1158 +1140,206 @@ app.post("/api/skills/import/files", upload.array("files"), (req, res) => {
           throw e;
         }
       }
-    });
+    }
 
     console.log(`DEBUG: Import successful for ${cleanName}`);
-    res.json({ success: true, name: cleanName });
+    res.json({ success: true, name: cleanName, folder });
   } catch (error) {
+    cleanupTempUploads(req.files);
+    fs.rmSync(skillDir, { recursive: true, force: true });
     console.error(`DEBUG: Error during file import:`, error);
     res.status(500).json({ error: "File import failed: " + error.message });
   }
 });
 
-// ──────────────────────── LIBRARY WORKFLOW ENDPOINTS ────────────────────────
+// POST /api/skills/import/zip – import a skill from zip archive
+app.post("/api/skills/import/zip", upload.single("file"), async (req, res) => {
+  const file = req.file;
+  const requestedName = (req.body?.name || "").trim();
+  const { folder, folderPath } = resolveLibraryFolderPath(req.body?.folder);
+  if (!canWriteToLibraryFolder(folder)) {
+    cleanupTempUploads(file ? [file] : []);
+    return res.status(400).json({ error: "Folder is required" });
+  }
+  if (!fs.existsSync(folderPath)) fs.mkdirSync(folderPath, { recursive: true });
 
-// GET /api/workflows – list all library workflows
-app.get("/api/workflows", (req, res) => {
-  if (!fs.existsSync(WORKFLOWS_PATH)) return res.json([]);
+  if (!file) {
+    return res.status(400).json({ error: "Zip file is required" });
+  }
+  if (path.extname(file.originalname || "").toLowerCase() !== ".zip") {
+    cleanupTempUploads([file]);
+    return res.status(400).json({ error: "Only .zip files are supported" });
+  }
 
-  const entries = fs.readdirSync(WORKFLOWS_PATH, { withFileTypes: true });
-  const workflows = entries
-    .filter((e) => e.isDirectory())
-    .map((e) => {
-      const workflowPath = path.join(WORKFLOWS_PATH, e.name);
-      const { description, hasDescription } = extractWorkflowDescription(workflowPath);
-
-      const stats = fs.statSync(workflowPath);
-      const created = stats.birthtime;
-      const modified = stats.mtime;
-      const tokens = calculateTokensRecursive(workflowPath);
-
-      return {
-        name: e.name,
-        description,
-        tokens,
-        hasDescription,
-        created,
-        modified,
-      };
+  const tempDir = path.join(
+    os.tmpdir(),
+    `skills-zip-import-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+  );
+  fs.mkdirSync(tempDir, { recursive: true });
+  try {
+    await runCommand("unzip", ["-q", file.path, "-d", tempDir], {
+      timeout: 120000,
     });
 
-  res.json(workflows);
-});
-
-// GET /api/workflows/:name/files – list files in a workflow
-app.get("/api/workflows/:name/files", (req, res) => {
-  const workflowDir = path.join(WORKFLOWS_PATH, req.params.name);
-  if (!fs.existsSync(workflowDir))
-    return res.status(404).json({ error: "Workflow not found" });
-  res.json(listFilesRecursive(workflowDir, workflowDir));
-});
-
-// GET /api/workflows/:name/file/* – read a specific workflow file
-app.get("/api/workflows/:name/file/*", (req, res) => {
-  const relativePath = req.params[0];
-  const filePath = path.join(WORKFLOWS_PATH, req.params.name, relativePath);
-
-  const workflowDir = path.join(WORKFLOWS_PATH, req.params.name);
-  if (!path.resolve(filePath).startsWith(path.resolve(workflowDir))) {
-    return res.status(403).json({ error: "Invalid path" });
-  }
-
-  if (!fs.existsSync(filePath))
-    return res.status(404).json({ error: "File not found" });
-
-  try {
-    const content = fs.readFileSync(filePath, "utf-8");
-    res.json({ path: relativePath, content });
-  } catch (e) {
-    res.status(500).json({ error: "Error reading file" });
-  }
-});
-
-// PUT /api/workflows/:name/file/* – write/update a workflow file
-app.put("/api/workflows/:name/file/*", (req, res) => {
-  const relativePath = req.params[0];
-  const filePath = path.join(WORKFLOWS_PATH, req.params.name, relativePath);
-
-  const workflowDir = path.join(WORKFLOWS_PATH, req.params.name);
-  if (!path.resolve(filePath).startsWith(path.resolve(workflowDir))) {
-    return res.status(403).json({ error: "Invalid path" });
-  }
-
-  const parentDir = path.dirname(filePath);
-  fs.mkdirSync(parentDir, { recursive: true });
-
-  try {
-    fs.writeFileSync(filePath, req.body.content || "", "utf-8");
-    res.json({ success: true, path: relativePath });
-  } catch (e) {
-    res.status(500).json({ error: "Error writing file" });
-  }
-});
-
-// DELETE /api/workflows/:name/file/* – delete a workflow file
-app.delete("/api/workflows/:name/file/*", (req, res) => {
-  const relativePath = req.params[0];
-  const filePath = path.join(WORKFLOWS_PATH, req.params.name, relativePath);
-
-  const workflowDir = path.join(WORKFLOWS_PATH, req.params.name);
-  if (!path.resolve(filePath).startsWith(path.resolve(workflowDir))) {
-    return res.status(403).json({ error: "Invalid path" });
-  }
-
-  if (!fs.existsSync(filePath))
-    return res.status(404).json({ error: "File not found" });
-
-  try {
-    const stats = fs.statSync(filePath);
-    if (stats.isDirectory()) {
-      fs.rmSync(filePath, { recursive: true, force: true });
-    } else {
-      fs.unlinkSync(filePath);
-    }
-    res.json({ success: true });
-  } catch (e) {
-    res.status(500).json({ error: "Error deleting file" });
-  }
-});
-
-// POST /api/workflows – create a new workflow folder
-app.post("/api/workflows", (req, res) => {
-  const { name } = req.body;
-  if (!name) return res.status(400).json({ error: "Name is required" });
-
-  const workflowDir = path.join(WORKFLOWS_PATH, name);
-  if (fs.existsSync(workflowDir))
-    return res.status(409).json({ error: "Workflow already exists" });
-
-  fs.mkdirSync(workflowDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(workflowDir, "workflow.md"),
-    `---\nname: ${name}\ndescription: Description of the ${name} workflow.\n---\n\n# ${name}\n\nMain workflow instructions go here.`,
-    "utf-8",
-  );
-
-  res.status(201).json({
-    name,
-    description: `Description of the ${name} workflow.`,
-  });
-});
-
-// DELETE /api/workflows/:name – delete a workflow
-app.delete("/api/workflows/:name", (req, res) => {
-  const workflowDir = path.join(WORKFLOWS_PATH, req.params.name);
-  if (!fs.existsSync(workflowDir))
-    return res.status(404).json({ error: "Workflow not found" });
-
-  fs.rmSync(workflowDir, { recursive: true, force: true });
-  res.json({ success: true });
-});
-
-// POST /api/workflows/import/github – import from GitHub
-app.post("/api/workflows/import/github", (req, res) => {
-  const { url, name } = req.body;
-  console.log(
-    `DEBUG: GitHub import request for workflow: URL=${url}, Name=${name}`,
-  );
-  if (!url) return res.status(400).json({ error: "URL is required" });
-
-  // Check if URL is a GitHub tree URL (specific folder in repo)
-  const githubTreeRegex =
-    /^https:\/\/github\.com\/([^\/]+)\/([^\/]+)\/tree\/([^\/]+)\/(.+)$/;
-  const match = url.match(githubTreeRegex);
-
-  if (match) {
-    // Handle GitHub tree URL
-    const [, owner, repo, branch, folderPath] = match;
-    let cleanName = name || path.basename(folderPath);
-    cleanName = cleanName.replace(/[^a-zA-Z0-9_\-\.]/g, "_");
-
-    const workflowDir = path.join(WORKFLOWS_PATH, cleanName);
-    if (fs.existsSync(workflowDir)) {
-      console.log(`DEBUG: Workflow directory already exists: ${workflowDir}`);
-      return res
-        .status(409)
-        .json({ error: `Workflow "${cleanName}" already exists` });
-    }
-
-    const tempDir = path.join(
-      os.tmpdir(),
-      `github-download-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
-    );
-
-    const archiveUrl = `https://api.github.com/repos/${owner}/${repo}/zipball/${branch}`;
-
-    exec(
-      `curl -L "${archiveUrl}" -o "${tempDir}.zip"`,
-      (err, stdout, stderr) => {
-        if (err) {
-          console.error("Download error:", stderr);
-          return res.status(500).json({ error: "Download failed: " + stderr });
-        }
-
-        exec(
-          `unzip -q "${tempDir}.zip" -d "${tempDir}"`,
-          (err, stdout, stderr) => {
-            if (err) {
-              console.error("Extract error:", stderr);
-              return res
-                .status(500)
-                .json({ error: "Extract failed: " + stderr });
-            }
-
-            const extractedDirs = fs
-              .readdirSync(tempDir, { withFileTypes: true })
-              .filter((dirent) => dirent.isDirectory());
-
-            if (extractedDirs.length === 0) {
-              return res
-                .status(500)
-                .json({ error: "No directories found in archive" });
-            }
-
-            const extractedRepoDir = path.join(tempDir, extractedDirs[0].name);
-            const sourcePath = path.join(extractedRepoDir, folderPath);
-
-            if (!fs.existsSync(sourcePath)) {
-              return res.status(500).json({
-                error: `Path does not exist in repository: ${folderPath}`,
-              });
-            }
-
-            fs.cpSync(sourcePath, workflowDir, { recursive: true });
-
-            fs.rmSync(`${tempDir}.zip`);
-            fs.rmSync(tempDir, { recursive: true, force: true });
-
-            res.json({ success: true, name: cleanName });
-          },
-        );
-      },
-    );
-  } else {
-    // Handle regular git repository URL
-    let cleanName = name || path.basename(url, ".git");
-    cleanName = cleanName.replace(/[^a-zA-Z0-9_\-\.]/g, "_");
-
-    const workflowDir = path.join(WORKFLOWS_PATH, cleanName);
-    if (fs.existsSync(workflowDir)) {
-      console.log(`DEBUG: Workflow directory already exists: ${workflowDir}`);
-      return res
-        .status(409)
-        .json({ error: `Workflow "${cleanName}" already exists` });
-    }
-
-    console.log(`DEBUG: Cloning ${url} to ${workflowDir}`);
-    exec(`git clone "${url}" "${workflowDir}"`, (err, stdout, stderr) => {
-      if (err) {
-        console.error("Git clone error:", stderr);
-        return res.status(500).json({ error: "Git clone failed: " + stderr });
-      }
-      console.log(`DEBUG: Clone successful. stdout: ${stdout}`);
-      fs.rmSync(path.join(workflowDir, ".git"), {
-        recursive: true,
-        force: true,
+    const roots = findPackageRoots(tempDir, ["skill.md", "SKILL.md"]);
+    if (roots.length === 0) {
+      return res.status(400).json({
+        error: "No valid skill found in zip (missing skill.md/SKILL.md)",
       });
+    }
+    if (roots.length > 1) {
+      return res.status(400).json({
+        error:
+          "Multiple skills found in zip. Please upload one skill archive at a time.",
+      });
+    }
 
-      res.json({ success: true, name: cleanName });
-    });
-  }
-});
+    const sourceDir = roots[0];
+    const zipBaseName = path.basename(
+      file.originalname || "imported-skill.zip",
+      path.extname(file.originalname || ""),
+    );
+    const defaultName = sourceDir === tempDir ? zipBaseName : path.basename(sourceDir);
+    const resolvedName = sanitizeSkillName(
+      requestedName || defaultName || zipBaseName,
+      "imported-skill",
+    );
 
-// POST /api/workflows/import/files – upload folder contents
-app.post("/api/workflows/import/files", upload.array("files"), (req, res) => {
-  console.log(
-    `DEBUG: Workflow file import request. Body keys: ${Object.keys(req.body)}`,
-  );
+    const targetDir = path.join(folderPath, resolvedName);
+    if (fs.existsSync(targetDir)) {
+      return res
+        .status(409)
+        .json({ error: `Skill "${resolvedName}" already exists` });
+    }
 
-  const { workflowName } = req.body;
-  let filePaths = [];
-  try {
-    filePaths = JSON.parse(req.body.paths || "[]");
+    fs.cpSync(sourceDir, targetDir, { recursive: true });
+    return res.json({ success: true, name: resolvedName, folder });
   } catch (e) {
-    console.error(`DEBUG: Failed to parse paths: ${req.body.paths}`, e);
+    return res.status(500).json({ error: "Zip import failed: " + e.message });
+  } finally {
+    cleanupTempUploads(file ? [file] : []);
+    cleanupPath(tempDir);
   }
+});
 
-  console.log(
-    `DEBUG: Importing workflow "${workflowName}". Files: ${req.files?.length}, Paths: ${filePaths.length}`,
-  );
+// ──────────────────────── GIT ENDPOINTS ────────────────────────
 
-  if (!workflowName || !req.files || req.files.length === 0) {
-    console.log("DEBUG: Missing workflowName or files");
-    return res.status(400).json({ error: "Missing workflow name or files" });
-  }
-
-  const cleanName = workflowName.replace(/[^a-zA-Z0-9_\-\.]/g, "_");
-  const workflowDir = path.join(WORKFLOWS_PATH, cleanName);
-
-  if (fs.existsSync(workflowDir)) {
-    return res
-      .status(409)
-      .json({ error: `Workflow "${cleanName}" already exists` });
-  }
-
-  fs.mkdirSync(workflowDir, { recursive: true });
-
+// GET /api/git/status – inspect repo status for skills library changes
+app.get("/api/git/status", async (req, res) => {
   try {
-    req.files.forEach((file, index) => {
-      const relativePath = (filePaths[index] || file.originalname).replace(
-        /^\//,
-        "",
-      );
-      const destPath = path.join(workflowDir, relativePath);
-
-      console.log(
-        `DEBUG: Processing file ${index}: tmp=${file.path}, dest=${destPath}`,
-      );
-
-      if (!path.resolve(destPath).startsWith(path.resolve(workflowDir))) {
-        console.warn(`DEBUG: Path traversal detected: ${destPath}`);
-        return res.status(403).json({ error: "Invalid path" });
-      }
-
-      const parentDir = path.dirname(destPath);
-      if (!fs.existsSync(parentDir))
-        fs.mkdirSync(parentDir, { recursive: true });
-
-      try {
-        fs.renameSync(file.path, destPath);
-      } catch (e) {
-        if (e.code === "EXDEV") {
-          console.log(
-            `DEBUG: EXDEV detected for ${file.path} -> ${destPath}. Using copy+unlink.`,
-          );
-          fs.copyFileSync(file.path, destPath);
-          fs.unlinkSync(file.path);
-        } else {
-          console.error(`DEBUG: Rename failed for ${file.path}:`, e);
-          throw e;
-        }
-      }
-    });
-
-    console.log(`DEBUG: Import successful for ${cleanName}`);
-    res.json({ success: true, name: cleanName });
-  } catch (error) {
-    console.error(`DEBUG: Error during file import:`, error);
-    res.status(500).json({ error: "File import failed: " + error.message });
-  }
-});
-
-// ──────────────────── CONTEXT SKILL FILE ENDPOINTS ────────────────────
-
-// GET /api/contexts/:contextName/skills/:skillName/files
-app.get("/api/contexts/:contextName/skills/:skillName/files", (req, res) => {
-  const config = loadConfig();
-  const context = config.context_cells.find(
-    (c) => c.name === req.params.contextName,
-  );
-  if (!context) return res.status(404).json({ error: "Context not found" });
-
-  const skillDir = path.join(
-    CONTEXTS_PATH,
-    context.folder,
-    req.params.skillName,
-  );
-  if (!fs.existsSync(skillDir))
-    return res.status(404).json({ error: "Skill not found" });
-  res.json(listFilesRecursive(skillDir, skillDir));
-});
-
-// GET /api/contexts/:contextName/skills/:skillName/file/*
-app.get("/api/contexts/:contextName/skills/:skillName/file/*", (req, res) => {
-  const config = loadConfig();
-  const context = config.context_cells.find(
-    (c) => c.name === req.params.contextName,
-  );
-  if (!context) return res.status(404).json({ error: "Context not found" });
-
-  const relativePath = req.params[0];
-  const filePath = path.join(
-    CONTEXTS_PATH,
-    context.folder,
-    req.params.skillName,
-    relativePath,
-  );
-  const skillDir = path.join(
-    CONTEXTS_PATH,
-    context.folder,
-    req.params.skillName,
-  );
-
-  if (!path.resolve(filePath).startsWith(path.resolve(skillDir))) {
-    return res.status(403).json({ error: "Invalid path" });
-  }
-  if (!fs.existsSync(filePath))
-    return res.status(404).json({ error: "File not found" });
-
-  try {
-    const content = fs.readFileSync(filePath, "utf-8");
-    res.json({ path: relativePath, content });
-  } catch (e) {
-    res.status(500).json({ error: "Error reading file" });
-  }
-});
-
-// PUT /api/contexts/:contextName/skills/:skillName/file/*
-app.put("/api/contexts/:contextName/skills/:skillName/file/*", (req, res) => {
-  const config = loadConfig();
-  const context = config.context_cells.find(
-    (c) => c.name === req.params.contextName,
-  );
-  if (!context) return res.status(404).json({ error: "Context not found" });
-
-  const relativePath = req.params[0];
-  const filePath = path.join(
-    CONTEXTS_PATH,
-    context.folder,
-    req.params.skillName,
-    relativePath,
-  );
-  const skillDir = path.join(
-    CONTEXTS_PATH,
-    context.folder,
-    req.params.skillName,
-  );
-
-  if (!path.resolve(filePath).startsWith(path.resolve(skillDir))) {
-    return res.status(403).json({ error: "Invalid path" });
-  }
-
-  const parentDir = path.dirname(filePath);
-  fs.mkdirSync(parentDir, { recursive: true });
-
-  try {
-    fs.writeFileSync(filePath, req.body.content || "", "utf-8");
-    res.json({ success: true, path: relativePath });
-  } catch (e) {
-    res.status(500).json({ error: "Error writing file" });
-  }
-});
-
-// DELETE /api/contexts/:contextName/skills/:skillName/file/*
-app.delete(
-  "/api/contexts/:contextName/skills/:skillName/file/*",
-  (req, res) => {
-    const config = loadConfig();
-    const context = config.context_cells.find(
-      (c) => c.name === req.params.contextName,
-    );
-    if (!context) return res.status(404).json({ error: "Context not found" });
-
-    const relativePath = req.params[0];
-    const filePath = path.join(
-      CONTEXTS_PATH,
-      context.folder,
-      req.params.skillName,
-      relativePath,
-    );
-    const skillDir = path.join(
-      CONTEXTS_PATH,
-      context.folder,
-      req.params.skillName,
-    );
-
-    if (!path.resolve(filePath).startsWith(path.resolve(skillDir))) {
-      return res.status(403).json({ error: "Invalid path" });
-    }
-    if (!fs.existsSync(filePath))
-      return res.status(404).json({ error: "File not found" });
-
-    try {
-      const stats = fs.statSync(filePath);
-      if (stats.isDirectory()) {
-        fs.rmSync(filePath, { recursive: true, force: true });
-      } else {
-        fs.unlinkSync(filePath);
-      }
-      res.json({ success: true });
-    } catch (e) {
-      res.status(500).json({ error: "Error deleting file" });
-    }
-  },
-);
-
-// POST /api/contexts/:contextName/skills – create a new skill in context
-app.post("/api/contexts/:contextName/skills", (req, res) => {
-  const config = loadConfig();
-  const context = config.context_cells.find(
-    (c) => c.name === req.params.contextName,
-  );
-  if (!context) return res.status(404).json({ error: "Context not found" });
-
-  const { name } = req.body;
-  if (!name) return res.status(400).json({ error: "Name is required" });
-
-  const skillDir = path.join(CONTEXTS_PATH, context.folder, name);
-  if (fs.existsSync(skillDir))
-    return res.status(409).json({ error: "Skill already exists" });
-
-  fs.mkdirSync(skillDir, { recursive: true });
-
-  if (!context.skills) context.skills = {};
-  context.skills[name] = { enabled: true, mode: "always_loaded" };
-  saveConfig(config);
-
-  res.status(201).json({ name, enabled: true, mode: "always_loaded" });
-});
-
-// DELETE /api/contexts/:contextName/skills/:skillName
-app.delete("/api/contexts/:contextName/skills/:skillName", (req, res) => {
-  const config = loadConfig();
-  const context = config.context_cells.find(
-    (c) => c.name === req.params.contextName,
-  );
-  if (!context) return res.status(404).json({ error: "Context not found" });
-
-  const skillDir = path.join(
-    CONTEXTS_PATH,
-    context.folder,
-    req.params.skillName,
-  );
-  if (!fs.existsSync(skillDir))
-    return res.status(404).json({ error: "Skill not found" });
-
-  fs.rmSync(skillDir, { recursive: true, force: true });
-
-  if (context.skills && context.skills[req.params.skillName]) {
-    delete context.skills[req.params.skillName];
-    saveConfig(config);
-  }
-
-  res.json({ success: true });
-});
-
-// ──────────────────── CONTEXT WORKFLOW ENDPOINTS ────────────────────
-
-// GET /api/contexts/:contextName/workflows – list workflows in a context
-app.get("/api/contexts/:contextName/workflows", (req, res) => {
-  const config = loadConfig();
-  const context = config.context_cells.find(
-    (c) => c.name === req.params.contextName,
-  );
-  if (!context) return res.status(404).json({ error: "Context not found" });
-
-  const contextDir = path.join(CONTEXTS_PATH, context.folder);
-  if (!fs.existsSync(contextDir)) return res.json([]);
-
-  // Workflows are subdirectories of the context folder
-  const entries = fs.readdirSync(contextDir, { withFileTypes: true });
-  const workflows = entries
-    .filter((e) => e.isDirectory())
-    .map((e) => {
-      // Check if this directory is a workflow by looking for workflow files
-      const workflowPath = path.join(contextDir, e.name);
-      const workflowFiles = fs.readdirSync(workflowPath);
-      const isWorkflow = workflowFiles.some(
-        (file) =>
-          file === "workflow.json" ||
-          file === "workflow.yaml" ||
-          file === "workflow.yml" ||
-          file === "workflow.md",
-      );
-
-      // Only process as workflow if it's identified as a workflow and is in the workflows config
-      if (
-        !isWorkflow ||
-        !(context.workflows && context.workflows.hasOwnProperty(e.name))
-      ) {
-        return null; // Not a workflow in this context, skip
-      }
-
-      const workflowToggle = context.workflows[e.name] || {
-        enabled: true,
-        mode: "always_loaded",
-      };
-      const { description, hasDescription } = extractWorkflowDescription(
-        path.join(contextDir, e.name)
-      );
-
-      const tokens = calculateTokensRecursive(workflowPath);
-
-      return {
-        name: e.name,
-        description,
-        enabled:
-          workflowToggle.enabled !== undefined ? workflowToggle.enabled : true,
-        mode: workflowToggle.mode || "always_loaded",
-        tokens,
-        hasDescription,
-      };
-    })
-    .filter(Boolean); // Remove null values
-
-  res.json(workflows);
-});
-
-// PATCH /api/contexts/:contextName/workflows/:workflowName/toggle
-app.patch(
-  "/api/contexts/:contextName/workflows/:workflowName/toggle",
-  (req, res) => {
-    const config = loadConfig();
-    const context = config.context_cells.find(
-      (c) => c.name === req.params.contextName,
-    );
-    if (!context) return res.status(404).json({ error: "Context not found" });
-
-    if (!context.workflows) context.workflows = {};
-    if (!context.workflows[req.params.workflowName]) {
-      context.workflows[req.params.workflowName] = {
-        enabled: true,
-        mode: "always_loaded",
-      };
-    }
-
-    const workflow = context.workflows[req.params.workflowName];
-    if (req.body.enabled !== undefined) workflow.enabled = req.body.enabled;
-    if (req.body.mode !== undefined) workflow.mode = req.body.mode;
-
-    saveConfig(config);
-    res.json(workflow);
-  },
-);
-
-// GET /api/contexts/:contextName/workflows/:workflowName/files
-app.get(
-  "/api/contexts/:contextName/workflows/:workflowName/files",
-  (req, res) => {
-    const config = loadConfig();
-    const context = config.context_cells.find(
-      (c) => c.name === req.params.contextName,
-    );
-    if (!context) return res.status(404).json({ error: "Context not found" });
-
-    const workflowDir = path.join(
-      CONTEXTS_PATH,
-      context.folder,
-      req.params.workflowName,
-    );
-    if (!fs.existsSync(workflowDir))
-      return res.status(404).json({ error: "Workflow not found" });
-    res.json(listFilesRecursive(workflowDir, workflowDir));
-  },
-);
-
-// GET /api/contexts/:contextName/workflows/:workflowName/file/*
-app.get(
-  "/api/contexts/:contextName/workflows/:workflowName/file/*",
-  (req, res) => {
-    const config = loadConfig();
-    const context = config.context_cells.find(
-      (c) => c.name === req.params.contextName,
-    );
-    if (!context) return res.status(404).json({ error: "Context not found" });
-
-    const relativePath = req.params[0];
-    const filePath = path.join(
-      CONTEXTS_PATH,
-      context.folder,
-      req.params.workflowName,
-      relativePath,
-    );
-    const workflowDir = path.join(
-      CONTEXTS_PATH,
-      context.folder,
-      req.params.workflowName,
-    );
-
-    if (!path.resolve(filePath).startsWith(path.resolve(workflowDir))) {
-      return res.status(403).json({ error: "Invalid path" });
-    }
-    if (!fs.existsSync(filePath))
-      return res.status(404).json({ error: "File not found" });
-
-    try {
-      const content = fs.readFileSync(filePath, "utf-8");
-      res.json({ path: relativePath, content });
-    } catch (e) {
-      res.status(500).json({ error: "Error reading file" });
-    }
-  },
-);
-
-// PUT /api/contexts/:contextName/workflows/:workflowName/file/*
-app.put(
-  "/api/contexts/:contextName/workflows/:workflowName/file/*",
-  (req, res) => {
-    const config = loadConfig();
-    const context = config.context_cells.find(
-      (c) => c.name === req.params.contextName,
-    );
-    if (!context) return res.status(404).json({ error: "Context not found" });
-
-    const relativePath = req.params[0];
-    const filePath = path.join(
-      CONTEXTS_PATH,
-      context.folder,
-      req.params.workflowName,
-      relativePath,
-    );
-    const workflowDir = path.join(
-      CONTEXTS_PATH,
-      context.folder,
-      req.params.workflowName,
-    );
-
-    if (!path.resolve(filePath).startsWith(path.resolve(workflowDir))) {
-      return res.status(403).json({ error: "Invalid path" });
-    }
-
-    const parentDir = path.dirname(filePath);
-    fs.mkdirSync(parentDir, { recursive: true });
-
-    try {
-      fs.writeFileSync(filePath, req.body.content || "", "utf-8");
-      res.json({ success: true, path: relativePath });
-    } catch (e) {
-      res.status(500).json({ error: "Error writing file" });
-    }
-  },
-);
-
-// DELETE /api/contexts/:contextName/workflows/:workflowName/file/*
-app.delete(
-  "/api/contexts/:contextName/workflows/:workflowName/file/*",
-  (req, res) => {
-    const config = loadConfig();
-    const context = config.context_cells.find(
-      (c) => c.name === req.params.contextName,
-    );
-    if (!context) return res.status(404).json({ error: "Context not found" });
-
-    const relativePath = req.params[0];
-    const filePath = path.join(
-      CONTEXTS_PATH,
-      context.folder,
-      req.params.workflowName,
-      relativePath,
-    );
-    const workflowDir = path.join(
-      CONTEXTS_PATH,
-      context.folder,
-      req.params.workflowName,
-    );
-
-    if (!path.resolve(filePath).startsWith(path.resolve(workflowDir))) {
-      return res.status(403).json({ error: "Invalid path" });
-    }
-    if (!fs.existsSync(filePath))
-      return res.status(404).json({ error: "File not found" });
-
-    try {
-      const stats = fs.statSync(filePath);
-      if (stats.isDirectory()) {
-        fs.rmSync(filePath, { recursive: true, force: true });
-      } else {
-        fs.unlinkSync(filePath);
-      }
-      res.json({ success: true });
-    } catch (e) {
-      res.status(500).json({ error: "Error deleting file" });
-    }
-  },
-);
-
-// POST /api/contexts/:contextName/workflows – create a new workflow in context
-app.post("/api/contexts/:contextName/workflows", (req, res) => {
-  const config = loadConfig();
-  const context = config.context_cells.find(
-    (c) => c.name === req.params.contextName,
-  );
-  if (!context) return res.status(404).json({ error: "Context not found" });
-
-  const { name } = req.body;
-  if (!name) return res.status(400).json({ error: "Name is required" });
-
-  const workflowDir = path.join(CONTEXTS_PATH, context.folder, name);
-  if (fs.existsSync(workflowDir))
-    return res.status(409).json({ error: "Workflow already exists" });
-
-  fs.mkdirSync(workflowDir, { recursive: true });
-
-  if (!context.workflows) context.workflows = {};
-  context.workflows[name] = { enabled: true, mode: "always_loaded" };
-  saveConfig(config);
-
-  res.status(201).json({ name, enabled: true, mode: "always_loaded" });
-});
-
-// DELETE /api/contexts/:contextName/workflows/:workflowName
-app.delete("/api/contexts/:contextName/workflows/:workflowName", (req, res) => {
-  const config = loadConfig();
-  const context = config.context_cells.find(
-    (c) => c.name === req.params.contextName,
-  );
-  if (!context) return res.status(404).json({ error: "Context not found" });
-
-  const workflowDir = path.join(
-    CONTEXTS_PATH,
-    context.folder,
-    req.params.workflowName,
-  );
-  if (!fs.existsSync(workflowDir))
-    return res.status(404).json({ error: "Workflow not found" });
-
-  fs.rmSync(workflowDir, { recursive: true, force: true });
-
-  if (context.workflows && context.workflows[req.params.workflowName]) {
-    delete context.workflows[req.params.workflowName];
-    saveConfig(config);
-  }
-
-  res.json({ success: true });
-});
-
-// ──────────────────────── SETTINGS PROFILES ENDPOINTS ────────────────────────
-
-// Ensure settings profiles directory exists
-function ensureSettingsProfilesDir() {
-  if (!fs.existsSync(SETTINGS_PROFILES_PATH)) {
-    fs.mkdirSync(SETTINGS_PROFILES_PATH, { recursive: true });
-  }
-}
-
-// GET /api/settings-profiles – list all settings profiles
-app.get("/api/settings-profiles", (req, res) => {
-  ensureSettingsProfilesDir();
-  try {
-    const files = fs.readdirSync(SETTINGS_PROFILES_PATH);
-    const profiles = files
-      .filter((f) => f.endsWith(".json"))
-      .map((f) => ({
-        name: f.replace(".json", ""),
-        created: fs.statSync(path.join(SETTINGS_PROFILES_PATH, f)).mtime,
+    await runCommand("git", ["rev-parse", "--is-inside-work-tree"]);
+    const branch = (
+      await runCommand("git", ["rev-parse", "--abbrev-ref", "HEAD"])
+    ).stdout;
+    const remote = (
+      await runCommand("git", ["remote", "get-url", "origin"]).catch(() => ({
+        stdout: "",
       }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-    res.json(profiles);
-  } catch (e) {
-    res.status(500).json({ error: "Failed to list profiles" });
-  }
-});
+    ).stdout;
+    const statusOutput = (
+      await runCommand("git", ["status", "--short", "--", ...GIT_SYNC_TARGETS])
+    ).stdout;
 
-// GET /api/settings-profiles/:name – get a specific settings profile
-app.get("/api/settings-profiles/:name", (req, res) => {
-  ensureSettingsProfilesDir();
-  const profilePath = path.join(
-    SETTINGS_PROFILES_PATH,
-    `${req.params.name}.json`,
-  );
-
-  if (!fs.existsSync(profilePath)) {
-    return res.status(404).json({ error: "Profile not found" });
-  }
-
-  try {
-    const profile = JSON.parse(fs.readFileSync(profilePath, "utf-8"));
-    res.json(profile);
-  } catch (e) {
-    res.status(500).json({ error: "Failed to read profile" });
-  }
-});
-
-// POST /api/settings-profiles – create or update a settings profile
-app.post("/api/settings-profiles", (req, res) => {
-  ensureSettingsProfilesDir();
-  const { name, contexts } = req.body;
-
-  if (!name) return res.status(400).json({ error: "Name is required" });
-
-  const profilePath = path.join(SETTINGS_PROFILES_PATH, `${name}.json`);
-
-  const profile = {
-    name,
-    contexts: contexts || [],
-    created_at: new Date().toISOString(),
-  };
-
-  try {
-    fs.writeFileSync(profilePath, JSON.stringify(profile, null, 2), "utf-8");
-    res.status(201).json(profile);
-  } catch (e) {
-    res.status(500).json({ error: "Failed to save profile" });
-  }
-});
-
-// DELETE /api/settings-profiles/:name – delete a settings profile
-app.delete("/api/settings-profiles/:name", (req, res) => {
-  ensureSettingsProfilesDir();
-  const profilePath = path.join(
-    SETTINGS_PROFILES_PATH,
-    `${req.params.name}.json`,
-  );
-
-  if (!fs.existsSync(profilePath)) {
-    return res.status(404).json({ error: "Profile not found" });
-  }
-
-  try {
-    fs.unlinkSync(profilePath);
-    res.json({ success: true });
-  } catch (e) {
-    res.status(500).json({ error: "Failed to delete profile" });
-  }
-});
-
-// ──────────────────────── SKILLHUB ENDPOINTS ────────────────────────
-
-// GET /api/skillhubs – list all skillhubs
-app.get("/api/skillhubs", (req, res) => {
-  if (!fs.existsSync(HUBS_BASE_PATH)) {
-    fs.mkdirSync(HUBS_BASE_PATH, { recursive: true });
-  }
-
-  try {
-    const entries = fs.readdirSync(HUBS_BASE_PATH, { withFileTypes: true });
-    const hubs = entries
-      .filter((e) => e.isDirectory())
-      .map((e) => ({
-        name: e.name,
-        created: fs.statSync(path.join(HUBS_BASE_PATH, e.name)).ctime,
-      }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-
-    const masterConfig = loadMasterConfig();
-    res.json({
-      hubs: hubs.map((h) => h.name),
-      active_hub: masterConfig.active_hub,
-    });
-  } catch (e) {
-    res.status(500).json({ error: "Failed to list skillhubs" });
-  }
-});
-
-// POST /api/skillhubs – create a new skillhub
-app.post("/api/skillhubs", (req, res) => {
-  const { name } = req.body;
-  if (!name) return res.status(400).json({ error: "Name is required" });
-
-  // Sanitize name
-  const hubName = name.replace(/[^a-zA-Z0-9_\-]/g, "_");
-  const hubPath = path.join(HUBS_BASE_PATH, hubName);
-
-  if (fs.existsSync(hubPath)) {
-    return res.status(409).json({ error: "Skillhub already exists" });
-  }
-
-  try {
-    // Create hub directory structure
-    fs.mkdirSync(hubPath, { recursive: true });
-    fs.mkdirSync(path.join(hubPath, "contexts"), { recursive: true });
-    fs.mkdirSync(path.join(hubPath, "skills"), { recursive: true });
-    fs.mkdirSync(path.join(hubPath, "workflows"), { recursive: true });
-    fs.mkdirSync(path.join(hubPath, "settings-profiles"), { recursive: true });
-
-    // Create default config
-    const defaultConfig = {
-      storage_path: hubPath,
-      context_cells: [],
-      settings: {
-        confirm_delete: true,
-        show_hidden_files: false,
-        auto_expand_folders: false,
-        github_token: null,
-      },
-    };
-    fs.writeFileSync(
-      path.join(hubPath, "config.json"),
-      JSON.stringify(defaultConfig, null, 2),
-      "utf-8",
-    );
-
-    // Update master config
-    const masterConfig = loadMasterConfig();
-    if (!masterConfig.hubs.includes(hubName)) {
-      masterConfig.hubs.push(hubName);
-      saveMasterConfig(masterConfig);
-    }
-
-    res
-      .status(201)
-      .json({ name: hubName, message: "Skillhub created successfully" });
-  } catch (e) {
-    res.status(500).json({ error: "Failed to create skillhub: " + e.message });
-  }
-});
-
-// POST /api/skillhubs/switch – switch to a different skillhub
-app.post("/api/skillhubs/switch", (req, res) => {
-  const { name } = req.body;
-  if (!name) return res.status(400).json({ error: "Name is required" });
-
-  const hubPath = path.join(HUBS_BASE_PATH, name);
-  if (!fs.existsSync(hubPath)) {
-    return res.status(404).json({ error: "Skillhub not found" });
-  }
-
-  try {
-    // Update master config
-    const masterConfig = loadMasterConfig();
-    masterConfig.active_hub = name;
-    saveMasterConfig(masterConfig);
-
-    // Update current paths
-    updateHubPaths(name);
+    const changes = statusOutput
+      ? statusOutput.split("\n").map((line) => {
+          const parsed = line.match(/^(.{1,2})\s+(.*)$/);
+          if (!parsed) {
+            return { status: "", file: line.trim() };
+          }
+          return {
+            status: parsed[1].trim(),
+            file: parsed[2].trim(),
+          };
+        })
+      : [];
 
     res.json({
-      name,
-      message: `Switched to skillhub "${name}". Please refresh the page.`,
+      repo_root: REPO_ROOT,
+      branch,
+      remote,
+      changed_count: changes.length,
+      changes,
+      sync_targets: GIT_SYNC_TARGETS,
     });
   } catch (e) {
-    res.status(500).json({ error: "Failed to switch skillhub: " + e.message });
+    res.status(500).json({
+      error: "Git status check failed: " + e.message,
+    });
   }
 });
 
-// DELETE /api/skillhubs/:name – delete a skillhub
-app.delete("/api/skillhubs/:name", (req, res) => {
-  const hubName = req.params.name;
-  const hubPath = path.join(HUBS_BASE_PATH, hubName);
+// POST /api/git/commit-push – stage, commit and optionally push skills changes
+app.post("/api/git/commit-push", async (req, res) => {
+  const { message, push = true, branch } = req.body || {};
+  const commitMessage =
+    (message || "").trim() || "chore: sync skills";
 
-  if (!fs.existsSync(hubPath)) {
-    return res.status(404).json({ error: "Skillhub not found" });
-  }
-
-  // Don't allow deleting the last hub or the active hub
-  const masterConfig = loadMasterConfig();
-  if (masterConfig.active_hub === hubName) {
-    return res.status(400).json({
-      error: "Cannot delete the active skillhub. Switch to another hub first.",
-    });
-  }
-
-  if (masterConfig.hubs.length <= 1) {
-    return res.status(400).json({
-      error: "Cannot delete the last skillhub. Create a new hub first.",
-    });
+  if (branch && !/^[A-Za-z0-9._/-]+$/.test(branch)) {
+    return res.status(400).json({ error: "Invalid branch name" });
   }
 
   try {
-    fs.rmSync(hubPath, { recursive: true, force: true });
+    await runCommand("git", ["rev-parse", "--is-inside-work-tree"]);
+    await runCommand("git", ["add", "--", ...GIT_SYNC_TARGETS]);
 
-    // Update master config
-    masterConfig.hubs = masterConfig.hubs.filter((h) => h !== hubName);
-    saveMasterConfig(masterConfig);
+    const stagedFilesOutput = (
+      await runCommand("git", [
+        "diff",
+        "--cached",
+        "--name-only",
+        "--",
+        ...GIT_SYNC_TARGETS,
+      ])
+    ).stdout;
+    const stagedFiles = stagedFilesOutput
+      ? stagedFilesOutput.split("\n").filter(Boolean)
+      : [];
 
-    res.json({ success: true, message: `Skillhub "${hubName}" deleted` });
-  } catch (e) {
-    res.status(500).json({ error: "Failed to delete skillhub: " + e.message });
-  }
-});
-
-// ──────────────────────── MCP STATE ENDPOINT ────────────────────────
-
-// GET /api/mcp/state – return MCP-ready state
-app.get("/api/mcp/state", (req, res) => {
-  const config = loadConfig();
-  const state = {
-    always_loaded_skills: [],
-    dynamic_skills: [],
-    disabled_skills: [],
-    always_loaded_workflows: [],
-    dynamic_workflows: [],
-    disabled_workflows: [],
-  };
-
-  for (const context of config.context_cells || []) {
-    if (context.enabled === false) continue;
-
-    const contextDir = path.join(CONTEXTS_PATH, context.folder);
-    if (!fs.existsSync(contextDir)) continue;
-
-    const entries = fs.readdirSync(contextDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-
-      const itemPath = path.join(contextDir, entry.name);
-      const itemFiles = fs.readdirSync(itemPath);
-
-      // Determine if this is a workflow by checking for specific workflow files
-      const isWorkflow = itemFiles.some(
-        (file) =>
-          file === "workflow.json" ||
-          file === "workflow.yaml" ||
-          file === "workflow.yml" ||
-          file === "workflow.md",
-      );
-
-      // Process workflows first (higher priority)
-      if (
-        context.workflows &&
-        context.workflows.hasOwnProperty(entry.name) &&
-        isWorkflow
-      ) {
-        const workflowToggle = context.workflows[entry.name] || {
-          enabled: true,
-          mode: "always_loaded",
-        };
-
-        if (!workflowToggle.enabled) {
-          state.disabled_workflows.push({
-            context: context.name,
-            workflow: entry.name,
-          });
-          continue;
-        }
-
-        const workflowInfo = {
-          context: context.name,
-          workflow: entry.name,
-          path: path.join(contextDir, entry.name),
-        };
-
-        if (workflowToggle.mode === "always_loaded") {
-          state.always_loaded_workflows.push(workflowInfo);
-        } else {
-          state.dynamic_workflows.push(workflowInfo);
-        }
-
-        // Skip processing as skill since it's identified as a workflow
-        continue;
-      }
-
-      // Process skills only if not identified as a workflow
-      if (
-        context.skills &&
-        context.skills.hasOwnProperty(entry.name) &&
-        !isWorkflow
-      ) {
-        const skillToggle = context.skills[entry.name] || {
-          enabled: true,
-          mode: "always_loaded",
-        };
-
-        if (!skillToggle.enabled) {
-          state.disabled_skills.push({
-            context: context.name,
-            skill: entry.name,
-          });
-          continue;
-        }
-
-        const skillInfo = {
-          context: context.name,
-          skill: entry.name,
-          path: path.join(contextDir, entry.name),
-        };
-
-        if (skillToggle.mode === "always_loaded") {
-          state.always_loaded_skills.push(skillInfo);
-        } else {
-          state.dynamic_skills.push(skillInfo);
-        }
-      }
+    let committed = false;
+    let commitHash = null;
+    if (stagedFiles.length > 0) {
+      await runCommand("git", ["commit", "-m", commitMessage]);
+      committed = true;
+      commitHash = (await runCommand("git", ["rev-parse", "HEAD"])).stdout;
     }
-  }
 
-  res.json(state);
+    const currentBranch =
+      (branch || "").trim() ||
+      (await runCommand("git", ["rev-parse", "--abbrev-ref", "HEAD"])).stdout;
+
+    let pushed = false;
+    if (push) {
+      await runCommand("git", ["push", "origin", currentBranch]);
+      pushed = true;
+    }
+
+    res.json({
+      success: true,
+      committed,
+      pushed,
+      branch: currentBranch,
+      commit_hash: commitHash,
+      staged_files: stagedFiles,
+      message:
+        committed || pushed
+          ? "Git operation completed"
+          : "No changes to commit or push",
+    });
+  } catch (e) {
+    const stderr = e?.result?.stderr || "";
+    const stdout = e?.result?.stdout || "";
+    res.status(500).json({
+      error: e.message,
+      stdout,
+      stderr,
+    });
+  }
 });
 
 // ──────────────────────── START SERVER ────────────────────────
 
 app.listen(port, () => {
-  const masterConfig = loadMasterConfig();
-  console.log(`Context Manager Web running at http://localhost:${port}`);
-  console.log(`Active SkillHub: ${masterConfig.active_hub}`);
-  console.log(`Storage: ${STORAGE_PATH}`);
+  console.log(`Skill Manager Web running at http://localhost:${port}`);
+  console.log(`Library skills path: ${LIBRARY_SKILLS_PATH}`);
   ensureDirectories();
 });

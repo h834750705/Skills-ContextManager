@@ -1,113 +1,86 @@
-# Skill-ContextManager & MCP Server
+# 技能管理中心（Skills-ContextManager）
 
-[![GitHub](https://img.shields.io/badge/GitHub-One--Man--Company%2FSkills--ContextManager-blue)](https://github.com/One-Man-Company/Skills-ContextManager)
+一个本地自托管的技能仓库管理项目。
+当前版本是 **skills-only**：只保留技能库管理与 Git 同步，不再包含 Context Cells / Workflows 页面模块。
 
-A self-hosted web application for managing AI skills, workflows, and contexts with full MCP (Model Context Protocol) integration. Organize, manage, and dynamically load specialized knowledge bases into any AI Agent just by toggling your Skills On/Off in simple local hosted WEB UI.
+![最新版界面截图](Skill-Contextmanager-screenshot.png)
 
-![Screenshot](Skill-Contextmanager-screenshot.png)
+## 当前版本功能（2026-03-31）
 
+### 1. 技能目录树管理
+- 树形目录浏览（支持多级目录）
+- 在目录节点上直接操作：新增子目录、新建技能、上传技能
+- `未分组` 目录支持展示与管理
 
-## Features
+### 2. 技能管理
+- 新建技能（自动生成 `skill.md` 模板）
+- 删除技能
+- 下载技能为 `.zip`
+- 双击技能进入文件编辑器（文件/文件夹增删改）
 
-### Web Application
-- **Skill & Workflow Management**: Create, edit, delete, and organize skills and workflows
-- **Multi-Hub Support**: Create isolated workspaces with separate skills/contexts
-- **Context Cells**: Organize skills/workflows into logical groups with enable/disable toggles
-- **Dual Mode**: Choose Always-loaded (auto-loaded) or Dynamic (on-demand) skills by on/off toggle
-- **File Editor**: Built-in editor with file tree, create/delete files & folders
-- **Import Sources**:
-  - 📂 **Folder**: Upload from local filesystem
-  - 🐙 **GitHub**: Clone from GitHub repositories
-  - ⚡ **Skills.sh**: Import from Skills.sh registry
-- **AI Description Generation**: Auto-generate skill descriptions using AI APIs
-- **Secure API Key Storage**: API keys stored with file mode 0600 (owner-only)
-- **Settings Profiles**: Save and load configuration presets
-- **Search & Filter**: Smart search, sort, favorites, active/inactive filters
-- **Token Counting**: Track context size in tokens
-- **Drag & Drop**: Move skills/workflows to contexts
+### 3. 技能导入
+- 从本地文件夹导入
+- 直接上传 `.zip` 导入
+- 从 GitHub 仓库/子路径导入
+- 从 Skills.sh 源导入
 
-### MCP Server
-- **3 Essential Tools** for AI Agents:
-  - `get_default_skills()` - Load skills with mode `"always_loaded"`
-  - `list_available_skills()` - List all enabled skills with modes
-  - `load_full_skill_context(name)` - Load dynamic skill on-demand
-- **Hub-Aware**: Works with active hub from multiple workspaces
-- **Mode Support**: `"always_loaded"` vs `"dynamic"` skill loading
-- **Type Support**: Both Skills and Workflows
+### 4. 检索与排序
+- 名称/目录/描述搜索
+- 收藏与仅看收藏
+- 时间筛选（今天/本周/本月）
+- 手动排序（目录内技能上下移动）
 
-## Quick Start
+### 5. Git 提交与推送
+- 页面顶部 `提交/推送` 按钮
+- 支持查看变更、填写提交信息、提交并推送
+- 若无推送权限，按团队流程提交 PR 即可
+
+## 目录约定
+
+- 代码仓库根目录：`Skills-ContextManager/`
+- Web 服务：`Skill-ContextManager/`
+- 技能真实存储目录：`MySkillsHUB/skills/`
+
+页面中的新增、删除、导入、编辑，都会直接修改 `MySkillsHUB/skills/` 下的真实文件。
+
+## 快速启动
 
 ```bash
-# Clone the repository
-git clone https://github.com/One-Man-Company/Skills-ContextManager.git
-cd Skills-ContextManager
+cd /Users/admin/Documents/xiangmu/Skills-ContextManager
 
-# Make setup script executable and run it
+# 首次执行（安装依赖、生成 mcp_settings）
 chmod +x setup.sh
 ./setup.sh
 
-# Start web application
-cd Skill-ContextManager && npm start
+# 启动 Web 服务
+npm --prefix /Users/admin/Documents/xiangmu/Skills-ContextManager/Skill-ContextManager start
 ```
 
-Access: `http://localhost:3000`
+访问：`http://127.0.0.1:3000`
 
-MCP configuration saved to `mcp_settings.json` - add this to your AI Agent's MCP settings.
+## 团队协作推荐流程
 
-> ⚠️ **Important**: Copy the content of `MCP_instructions.md` to your AI Agent's System prompt or rules configuration.
+1. 在页面管理技能（或直接改 `MySkillsHUB/skills/`）
+2. 页面点 `提交/推送`（或终端 `git add/commit/push`）
+3. 团队成员 `git pull` 获取最新技能库
 
-## MCP Configuration
+## MCP 接入
 
-The `setup.sh` script generates `mcp_settings.json` with correct paths. Add it to your AI Agent's MCP settings file:
+`setup.sh` 会生成 `mcp_settings.json`。把它配置到你的 Agent MCP 客户端中即可。
 
-```json
-{
-  "Skills-ContextManager": {
-    "command": "/absolute/path/Skills-MCP/.venv/bin/python3",
-    "args": ["-u", "/absolute/path/Skills-MCP/mcp_server.py"],
-    "env": {}
-  }
-}
-```
+同时建议把 [`MCP_instructions.md`](MCP_instructions.md) 作为系统提示词规则文件。
 
-## MCP Tools
+## 常见问题
 
-AI Agents need only these 3 tools. Usage details are in `MCP_instructions.md` (system prompt):
+### 页面改动会不会改到代码仓库？
+会。改的是 `MySkillsHUB/skills/` 的真实文件。
 
-| Tool | Description |
-|------|-------------|
-| `get_default_skills()` | Load all skills with mode `"always_loaded"` into context |
-| `list_available_skills()` | List all enabled skills with descriptions and modes |
-| `load_full_skill_context(name)` | Load a specific skill on-demand (for mode `"dynamic"`) |
+### 上传后代码里能看到吗？
+能。上传成功后会落盘到仓库目录，可直接提交。
 
-### mcpservers.org Submission
-
-| Field | Value |
-|-------|-------|
-| Name | Skills-ContextManager |
-| Description | Web UI for managing AI skills with MCP integration |
-| Repository | https://github.com/One-Man-Company/Skills-ContextManager |
-| Command | `[path]/Skills-MCP/.venv/bin/python3` |
-| Args | `-u [path]/Skills-MCP/mcp_server.py` |
-
-## Included Skills & Workflows
-
-The repository includes starter content in `MySkillsHUB/`:
-
-**Skills (39):**
-architecture, behavioral-modes, clean-code, code-review-checklist, documentation-templates, frontend-design, game-development, i18n-localization, mobile-design, nextjs-react-expert, nodejs-best-practices, parallel-agents, performance-profiling, python-patterns, seo-fundamentals, server-management, skill-creator, systematic-debugging, ui-ux-pro-max, vulnerability-scanner, webapp-testing, api-patterns, and more.
-
-**Workflows (3):**
-- best-standard-autonomous-coding
-- elite-cognitive-operator-system
-- plan-mode
-
-All content is automatically copied to your library on first setup.
+### 为什么 `npm start` 报找不到 `package.json`？
+你需要在 `Skill-ContextManager/` 子目录启动，或者使用上面的 `npm --prefix ... start` 命令。
 
 ## License
 
-MIT License
-
----
-
-**Created**: February 2026
+MIT
